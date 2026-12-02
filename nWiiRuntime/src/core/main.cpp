@@ -1323,7 +1323,11 @@ int main(int argc, char **argv) {
         }
 
         if (const char *shot_pfx = std::getenv("NWII_SCREENSHOT")) {
-          static int shot_frame = 0;
+          // Numbered by guest frame, the same counter the benchmarks and the
+          // plan quote, so a Vulkan capture and a GL capture of index N are the
+          // same guest frame even when the backends run at different rates.
+          extern uint64_t g_stat_frames;
+          const int shot_frame = (int)g_stat_frames;
           static const int shot_every = []() {
             if (const char *e = std::getenv("NWII_SHOT_EVERY")) {
               int v = std::atoi(e);
@@ -1339,7 +1343,6 @@ int main(int argc, char **argv) {
             const char *e = std::getenv("NWII_SHOT_TO");
             return e ? std::atoi(e) : 0x7fffffff;
           }();
-          ++shot_frame;
           if (shot_frame >= shot_from && shot_frame <= shot_to &&
               (shot_frame % shot_every) == 0) {
             std::vector<unsigned char> px(640 * 480 * 4);

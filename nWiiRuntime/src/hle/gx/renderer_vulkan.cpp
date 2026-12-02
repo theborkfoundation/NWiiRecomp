@@ -21,6 +21,8 @@
 
 void GX_GetClearColor(unsigned char rgba[4]);
 
+extern uint64_t g_stat_frames;
+
 namespace nwii::runtime {
 extern CPUContext *g_ctx_ptr;
 }
@@ -740,9 +742,27 @@ void append_vertex(VulkanState &s, const VertexData &v) {
   if (!s.vb_ptr) return;
   if ((VkDeviceSize)(s.vb_used + 1) * sizeof(VkVertex) > s.vb_capacity) return;
   VkVertex *dst = static_cast<VkVertex *>(s.vb_ptr) + s.vb_used;
-  dst->pos[0] = v.pos[0];
-  dst->pos[1] = v.pos[1];
-  dst->pos[2] = v.pos[2];
+  float x = v.pos[0], y = v.pos[1], z = v.pos[2];
+  if (!v.pre_xf) {
+    // Object space: apply the per-draw position matrix, as the GL renderer
+    // does. Without it these vertices land in clip space untransformed and the
+    // draw disappears.
+    const uint32_t base = (uint32_t)v.posMtxIdx * 4u;
+    const float *m = g_state.posMatrices;
+    if (v.has_pos && base + 12u <= 256u) {
+      dst->pos[0] = x * m[base + 0] + y * m[base + 1] + z * m[base + 2] + m[base + 3];
+      dst->pos[1] = x * m[base + 4] + y * m[base + 5] + z * m[base + 6] + m[base + 7];
+      dst->pos[2] = x * m[base + 8] + y * m[base + 9] + z * m[base + 10] + m[base + 11];
+    } else {
+      dst->pos[0] = x;
+      dst->pos[1] = y;
+      dst->pos[2] = z;
+    }
+  } else {
+    dst->pos[0] = x;
+    dst->pos[1] = y;
+    dst->pos[2] = z;
+  }
   if (v.has_color) {
     dst->col[0] = v.color[0];
     dst->col[1] = v.color[1];
@@ -1056,7 +1076,8 @@ void record_present(VulkanState &s, uint32_t image_index) {
   vkCmdEndRenderPass(cmd);
 
   const ShotConfig &shots = shot_config();
-  ++s.shot_index;
+  // Guest frame index, matching the GL path so the two can be compared.
+  s.shot_index = (int)g_stat_frames;
   s.shot_pending = shots.prefix && s.shot_index >= shots.from &&
                    s.shot_index <= shots.to &&
                    (s.shot_index % shots.every) == 0;
