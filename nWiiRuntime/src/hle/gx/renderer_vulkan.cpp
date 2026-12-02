@@ -1292,6 +1292,30 @@ public:
         // Same register semantics as the GL renderer; only the draws record
         // which state was in force when they appeared.
         ApplyBPRegister((uint8_t)c.reg, c.val);
+      } else if (c.type == GXCommandType::XFRegister) {
+        // XF carries the position matrices, the projection and the lights.
+        // Skipping it leaves the projection unset and every object-space draw
+        // collapsed to the origin.
+        int addr = c.reg;
+        for (size_t i = 0; i < c.payload.size(); ++i) {
+          const int a = addr + (int)i;
+          const float v = c.payload[i];
+          if (a >= 0x1000 && a < 0x1100) {
+            g_state.xf[a - 0x1000] = v;
+          }
+          if (a >= 0x0000 && a <= 0x00FF) {
+            g_state.posMatrices[a] = v;
+          } else if (a >= 0x0400 && a <= 0x045F) {
+            g_state.normalMatrices[a - 0x0400] = v;
+          } else if (a >= 0x0600 && a <= 0x067F) {
+            int li = (a - 0x0600) / 16;
+            g_state.lights[li][(a - 0x0600) % 16] = v;
+          } else if (a >= 0x1020 && a <= 0x1026) {
+            g_state.projection[a - 0x1020] = v;
+            if (a == 0x1026) std::memcpy(&g_state.projType, &v, 4);
+            g_state.projSet = true;
+          }
+        }
       } else if (c.type == GXCommandType::DrawPrimitive) {
         append_draw(s, c, snapshot_state());
       }
