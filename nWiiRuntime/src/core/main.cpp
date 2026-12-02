@@ -303,18 +303,9 @@ int main(int argc, char **argv) {
         std::cerr << "[GL] no display mode: " << SDL_GetError()
                   << " (screen locked or no display attached?)" << std::endl;
     }
-    const bool use_gl =
-        nwii::runtime::Config::get().backend == nwii::runtime::Backend::OpenGL ||
-        gles_requested;
     uint32_t window_flags = (hidden_window ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN) |
-                            SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
-    if (use_gl) {
-        window_flags |= SDL_WINDOW_OPENGL;
-    } else {
-#ifdef SDL_WINDOW_METAL
-        window_flags |= SDL_WINDOW_METAL;
-#endif
-    }
+                            SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
+                            SDL_WINDOW_OPENGL;
     window = SDL_CreateWindow("NWiiRecomp", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                               nwii::runtime::Config::get().window_width,
                               nwii::runtime::Config::get().window_height,
@@ -334,104 +325,102 @@ int main(int argc, char **argv) {
     
     extern void GX_SetWindow(void *);
     GX_SetWindow(window);
-    if (use_gl) {
-      gl_ctx = SDL_GL_CreateContext(window);
-      if (!gl_ctx) {
-        std::cerr << "SDL_GL_CreateContext failed for "
-                  << (gles_requested ? "OpenGL ES 3.0" : "OpenGL 3.3") << ": "
-                  << SDL_GetError() << "\n";
-        if (gles_requested) {
-          std::cerr
-              << "[GL] No fallback to desktop OpenGL: the selected GLES profile "
-                 "must be available. Provide a GLES 3.0 driver (for example "
-                 "Mesa/EGL on Linux) or an SDL build with ANGLE and set "
-                 "SDL_OPENGL_ES_DRIVER.\n";
-        }
-        return 1;
-      }
-      if (!gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress)) {
-        std::cerr << "glad: failed to load GL functions for "
-                  << (gles_requested ? "OpenGL ES 3.0" : "OpenGL 3.3") << "\n";
-        return 1;
-      }
-      const char *gl_version = (const char *)glGetString(GL_VERSION);
-      const char *gl_renderer = (const char *)glGetString(GL_RENDERER);
-      const char *gl_vendor = (const char *)glGetString(GL_VENDOR);
-      const char *gl_glsl =
-          (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION);
-      const bool context_is_es =
-          gl_version && std::strstr(gl_version, "OpenGL ES") != nullptr;
-      int ctx_major = 0, ctx_minor = 0;
-      SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &ctx_major);
-      SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &ctx_minor);
-      std::cout << "[GL] " << (gl_renderer ? gl_renderer : "?") << " | "
-                << (gl_version ? gl_version : "?") << std::endl;
-      std::cout << "[GL] vendor=" << (gl_vendor ? gl_vendor : "?")
-                << " glsl=" << (gl_glsl ? gl_glsl : "?")
-                << " requested=" << (gles_requested ? "OpenGLES" : "OpenGL")
-                << " context=" << ctx_major << "." << ctx_minor << std::endl;
-
+    gl_ctx = SDL_GL_CreateContext(window);
+    if (!gl_ctx) {
+      std::cerr << "SDL_GL_CreateContext failed for "
+                << (gles_requested ? "OpenGL ES 3.0" : "OpenGL 3.3") << ": "
+                << SDL_GetError() << "\n";
       if (gles_requested) {
-        auto refuse = [&](const char *why) {
-          std::cerr << "[GL] OpenGL ES 3.0 is not usable: " << why
-                    << ". Refusing to fall back to desktop OpenGL."
-                    << std::endl;
-        };
-        if (!context_is_es) {
-          refuse("the created context is not an OpenGL ES context");
-          return 1;
-        }
-        if (ctx_major < 3 || !glad_glGenVertexArrays ||
-            !glad_glBindFramebuffer || !glad_glBlitFramebuffer ||
-            !glad_glCopyTexImage2D || !glad_glFramebufferTexture2D ||
-            !glad_glRenderbufferStorage || !glad_glReadPixels ||
-            !glad_glTexImage2D) {
-          refuse("required ES 3.0 entry points are missing");
-          return 1;
-        }
-        // ES 3.0 names for limits whose enums the desktop GLAD header does
-        // not expose.
-        constexpr GLenum kMaxVaryingVectors = 0x8DFC;
-        constexpr GLenum kMaxVertexUniformVectors = 0x8DFB;
-        constexpr GLenum kMaxFragmentUniformVectors = 0x8DFD;
-        GLint tex_units = 0, tex_size = 0, varyings = 0, fs_uniforms = 0,
-              vs_uniforms = 0, vertex_attribs = 0;
-        glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &tex_units);
-        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &tex_size);
-        glGetIntegerv(kMaxVaryingVectors, &varyings);
-        glGetIntegerv(kMaxFragmentUniformVectors, &fs_uniforms);
-        glGetIntegerv(kMaxVertexUniformVectors, &vs_uniforms);
-        glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &vertex_attribs);
-        std::cout << "[GL] ES limits: tex_units=" << tex_units
-                  << " max_tex=" << tex_size << " varyings=" << varyings
-                  << " fs_uniforms=" << fs_uniforms
-                  << " vs_uniforms=" << vs_uniforms
-                  << " vertex_attribs=" << vertex_attribs << std::endl;
-        if (tex_units < 8 || tex_size < 1024 || varyings < 10 ||
-            vertex_attribs < 4 || fs_uniforms < 64 || vs_uniforms < 128) {
-          refuse("driver limits are below the TEV shader requirements");
-          return 1;
-        }
+        std::cerr
+            << "[GL] No fallback to desktop OpenGL: the selected GLES profile "
+               "must be available. Provide a GLES 3.0 driver (for example "
+               "Mesa/EGL on Linux) or an SDL build with ANGLE and set "
+               "SDL_OPENGL_ES_DRIVER.\n";
       }
-      // NWII_NO_VSYNC=1 keeps SDL_GL_SwapWindow from blocking on the display
-      // link; without an active display (locked screen, headless CI) the wait
-      // never completes and the whole guest stalls on vblank.
-      // Never present a visible window unsynchronised. NWII_NO_VSYNC exists to
-      // stop the swap stalling when there is no real display link (hidden or
-      // headless capture runs); for a window the user can see, tearing is a
-      // bug, not a diagnostic.
-      const bool no_vsync_env = std::getenv("NWII_NO_VSYNC") != nullptr;
-      const bool allow_no_vsync = hidden_window || headless;
-      const int want_interval = (no_vsync_env && allow_no_vsync) ? 0 : 1;
-      const int swap_rc = SDL_GL_SetSwapInterval(want_interval);
-      std::cout << "[Video] swap interval request=" << want_interval
-                << " rc=" << swap_rc
-                << " actual=" << SDL_GL_GetSwapInterval()
-                << " (NO_VSYNC=" << (no_vsync_env ? 1 : 0) << ")" << std::endl;
-      if (no_vsync_env && !allow_no_vsync) {
-        std::cout << "[Video] NWII_NO_VSYNC ignored for a visible window; run "
-                     "with NWII_HIDDEN_WINDOW=1 for capture runs.\n";
+      return 1;
+    }
+    if (!gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress)) {
+      std::cerr << "glad: failed to load GL functions for "
+                << (gles_requested ? "OpenGL ES 3.0" : "OpenGL 3.3") << "\n";
+      return 1;
+    }
+    const char *gl_version = (const char *)glGetString(GL_VERSION);
+    const char *gl_renderer = (const char *)glGetString(GL_RENDERER);
+    const char *gl_vendor = (const char *)glGetString(GL_VENDOR);
+    const char *gl_glsl =
+        (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION);
+    const bool context_is_es =
+        gl_version && std::strstr(gl_version, "OpenGL ES") != nullptr;
+    int ctx_major = 0, ctx_minor = 0;
+    SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &ctx_major);
+    SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &ctx_minor);
+    std::cout << "[GL] " << (gl_renderer ? gl_renderer : "?") << " | "
+              << (gl_version ? gl_version : "?") << std::endl;
+    std::cout << "[GL] vendor=" << (gl_vendor ? gl_vendor : "?")
+              << " glsl=" << (gl_glsl ? gl_glsl : "?")
+              << " requested=" << (gles_requested ? "OpenGLES" : "OpenGL")
+              << " context=" << ctx_major << "." << ctx_minor << std::endl;
+
+    if (gles_requested) {
+      auto refuse = [&](const char *why) {
+        std::cerr << "[GL] OpenGL ES 3.0 is not usable: " << why
+                  << ". Refusing to fall back to desktop OpenGL."
+                  << std::endl;
+      };
+      if (!context_is_es) {
+        refuse("the created context is not an OpenGL ES context");
+        return 1;
       }
+      if (ctx_major < 3 || !glad_glGenVertexArrays ||
+          !glad_glBindFramebuffer || !glad_glBlitFramebuffer ||
+          !glad_glCopyTexImage2D || !glad_glFramebufferTexture2D ||
+          !glad_glRenderbufferStorage || !glad_glReadPixels ||
+          !glad_glTexImage2D) {
+        refuse("required ES 3.0 entry points are missing");
+        return 1;
+      }
+      // ES 3.0 names for limits whose enums the desktop GLAD header does
+      // not expose.
+      constexpr GLenum kMaxVaryingVectors = 0x8DFC;
+      constexpr GLenum kMaxVertexUniformVectors = 0x8DFB;
+      constexpr GLenum kMaxFragmentUniformVectors = 0x8DFD;
+      GLint tex_units = 0, tex_size = 0, varyings = 0, fs_uniforms = 0,
+            vs_uniforms = 0, vertex_attribs = 0;
+      glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &tex_units);
+      glGetIntegerv(GL_MAX_TEXTURE_SIZE, &tex_size);
+      glGetIntegerv(kMaxVaryingVectors, &varyings);
+      glGetIntegerv(kMaxFragmentUniformVectors, &fs_uniforms);
+      glGetIntegerv(kMaxVertexUniformVectors, &vs_uniforms);
+      glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &vertex_attribs);
+      std::cout << "[GL] ES limits: tex_units=" << tex_units
+                << " max_tex=" << tex_size << " varyings=" << varyings
+                << " fs_uniforms=" << fs_uniforms
+                << " vs_uniforms=" << vs_uniforms
+                << " vertex_attribs=" << vertex_attribs << std::endl;
+      if (tex_units < 8 || tex_size < 1024 || varyings < 10 ||
+          vertex_attribs < 4 || fs_uniforms < 64 || vs_uniforms < 128) {
+        refuse("driver limits are below the TEV shader requirements");
+        return 1;
+      }
+    }
+    // NWII_NO_VSYNC=1 keeps SDL_GL_SwapWindow from blocking on the display
+    // link; without an active display (locked screen, headless CI) the wait
+    // never completes and the whole guest stalls on vblank.
+    // Never present a visible window unsynchronised. NWII_NO_VSYNC exists to
+    // stop the swap stalling when there is no real display link (hidden or
+    // headless capture runs); for a window the user can see, tearing is a
+    // bug, not a diagnostic.
+    const bool no_vsync_env = std::getenv("NWII_NO_VSYNC") != nullptr;
+    const bool allow_no_vsync = hidden_window || headless;
+    const int want_interval = (no_vsync_env && allow_no_vsync) ? 0 : 1;
+    const int swap_rc = SDL_GL_SetSwapInterval(want_interval);
+    std::cout << "[Video] swap interval request=" << want_interval
+              << " rc=" << swap_rc
+              << " actual=" << SDL_GL_GetSwapInterval()
+              << " (NO_VSYNC=" << (no_vsync_env ? 1 : 0) << ")" << std::endl;
+    if (no_vsync_env && !allow_no_vsync) {
+      std::cout << "[Video] NWII_NO_VSYNC ignored for a visible window; run "
+                   "with NWII_HIDDEN_WINDOW=1 for capture runs.\n";
     }
     
     glGenFramebuffers(1, &efb_fbo);

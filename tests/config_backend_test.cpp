@@ -1,6 +1,6 @@
 // Backend selection: the documented "OpenGLES" spelling is accepted
-// case-insensitively, OpenGL remains the default, and Metal keeps its existing
-// fallback.
+// case-insensitively, OpenGL remains the default, and unknown values fall back
+// to it.
 #include "runtime/config.h"
 
 #include <cstdio>
@@ -43,12 +43,6 @@ int main() {
   }
 
   load_backend(cfg, "OpenGL");
-  config.backend = Backend::OpenGLES;
-  config.load(cfg.string());
-  CHECK(config.backend == Backend::OpenGL);
-
-  // Metal is still routed to the desktop GL fallback until it exists.
-  load_backend(cfg, "Metal");
   config.backend = Backend::OpenGLES;
   config.load(cfg.string());
   CHECK(config.backend == Backend::OpenGL);

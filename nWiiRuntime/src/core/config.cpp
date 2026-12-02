@@ -41,14 +41,7 @@ void Config::load(const std::string& filepath) {
                            [](unsigned char c) {
                                return (char)std::tolower(c);
                            });
-            if (name == "metal") {
-                // The Metal renderer is not implemented (empty Render/Present)
-                // and initialization would call GL without a context. Fall
-                // back until the backend exists end to end.
-                backend = Backend::OpenGL;
-                std::cout << "[Config] Metal backend is not implemented yet; "
-                             "using OpenGL." << std::endl;
-            } else if (name == "opengles") {
+            if (name == "opengles") {
                 backend = Backend::OpenGLES;
                 std::cout << "[Config] Backend set to OpenGL ES." << std::endl;
             } else if (name == "opengl") {

@@ -1,14 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(nWiiRecomp LANGUAGES C CXX)
 
-# Only the macOS Metal renderer needs Objective-C. Keeping these languages off
-# other platforms lets a Linux ARM64 cross toolchain configure this project
-# without an Objective-C compiler for the target.
-if(APPLE)
-    enable_language(OBJC)
-    enable_language(OBJCXX)
-endif()
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
