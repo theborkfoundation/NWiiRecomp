@@ -1,5 +1,7 @@
 #include "runtime/gx/renderer.h"
 #include "runtime/config.h"
+#include "runtime/gx_state.h"
+#include "runtime/gx/vulkan_shaders.h"
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_vulkan.h>
@@ -53,9 +55,53 @@ struct VulkanState {
   VkSemaphore sem_draw = VK_NULL_HANDLE;
   VkFence fence = VK_NULL_HANDLE;
 
+  VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+  VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+  VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+  VkDescriptorSet desc_set = VK_NULL_HANDLE;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+
+  VkBuffer vb = VK_NULL_HANDLE;
+  VkDeviceMemory vb_memory = VK_NULL_HANDLE;
+  void *vb_ptr = nullptr;
+  VkDeviceSize vb_capacity = 0;
+  uint32_t vb_used = 0;
+
+  VkBuffer ubo = VK_NULL_HANDLE;
+  VkDeviceMemory ubo_memory = VK_NULL_HANDLE;
+  float *ubo_ptr = nullptr;
+
+  struct DrawRange { uint32_t first, count; };
+  std::vector<DrawRange> draws;
+
   uint64_t frames = 0;
   uint64_t commands_seen = 0;
 };
+
+struct VkVertex {
+  float pos[3];
+  float col[4];
+};
+
+// Same matrix the GL renderer uploads as `mvp` (column-major), so both backends
+// project identically.
+void compute_projection(float p[16]) {
+  const float *sp = nwii::runtime::gx::g_state.projection;
+  for (int i = 0; i < 16; ++i) p[i] = 0.0f;
+  if (!nwii::runtime::gx::g_state.projSet) {
+    p[0] = p[5] = p[10] = p[15] = 1.0f;
+  } else if (nwii::runtime::gx::g_state.projType == 0) {
+    p[0] = sp[0]; p[8] = sp[1];
+    p[5] = sp[2]; p[9] = sp[3];
+    p[10] = 2.0f * sp[4] - 1.0f; p[14] = 2.0f * sp[5];
+    p[11] = -1.0f;
+  } else {
+    p[0] = sp[0]; p[12] = sp[1];
+    p[5] = sp[2]; p[13] = sp[3];
+    p[10] = sp[4]; p[14] = sp[5];
+    p[15] = 1.0f;
+  }
+}
 
 VulkanState g_vk;
 
@@ -403,6 +449,224 @@ void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect
                        &b);
 }
 
+bool create_pipeline(VulkanState &s) {
+  VkShaderModuleCreateInfo vci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+  vci.codeSize = sizeof(vk_shaders::kTriangleVert);
+  vci.pCode = vk_shaders::kTriangleVert;
+  VkShaderModule vert;
+  check(vkCreateShaderModule(s.device, &vci, nullptr, &vert), "vertex module");
+  VkShaderModuleCreateInfo fci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+  fci.codeSize = sizeof(vk_shaders::kTriangleFrag);
+  fci.pCode = vk_shaders::kTriangleFrag;
+  VkShaderModule frag;
+  check(vkCreateShaderModule(s.device, &fci, nullptr, &frag), "fragment module");
+
+  VkDescriptorSetLayoutBinding binding{};
+  binding.binding = 0;
+  binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  binding.descriptorCount = 1;
+  binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+  VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  dsl.bindingCount = 1;
+  dsl.pBindings = &binding;
+  check(vkCreateDescriptorSetLayout(s.device, &dsl, nullptr, &s.set_layout),
+        "descriptor set layout");
+
+  VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  plci.setLayoutCount = 1;
+  plci.pSetLayouts = &s.set_layout;
+  check(vkCreatePipelineLayout(s.device, &plci, nullptr, &s.pipeline_layout),
+        "pipeline layout");
+
+  VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+  VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pci.maxSets = 1;
+  pci.poolSizeCount = 1;
+  pci.pPoolSizes = &ps;
+  check(vkCreateDescriptorPool(s.device, &pci, nullptr, &s.desc_pool),
+        "descriptor pool");
+  VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  dai.descriptorPool = s.desc_pool;
+  dai.descriptorSetCount = 1;
+  dai.pSetLayouts = &s.set_layout;
+  check(vkAllocateDescriptorSets(s.device, &dai, &s.desc_set), "descriptor set");
+
+  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  bci.size = 8u * 1024u * 1024u;
+  bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+  bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  check(vkCreateBuffer(s.device, &bci, nullptr, &s.vb), "vertex buffer");
+  VkMemoryRequirements vreq;
+  vkGetBufferMemoryRequirements(s.device, s.vb, &vreq);
+  VkMemoryAllocateInfo vmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  vmai.allocationSize = vreq.size;
+  vmai.memoryTypeIndex = find_memory_type(
+      s, vreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  check(vkAllocateMemory(s.device, &vmai, nullptr, &s.vb_memory), "vb memory");
+  check(vkBindBufferMemory(s.device, s.vb, s.vb_memory, 0), "vb bind");
+  check(vkMapMemory(s.device, s.vb_memory, 0, VK_WHOLE_SIZE, 0, &s.vb_ptr),
+        "vb map");
+  s.vb_capacity = bci.size;
+
+  VkBufferCreateInfo uci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  uci.size = 64;
+  uci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+  check(vkCreateBuffer(s.device, &uci, nullptr, &s.ubo), "uniform buffer");
+  VkMemoryRequirements ureq;
+  vkGetBufferMemoryRequirements(s.device, s.ubo, &ureq);
+  VkMemoryAllocateInfo umai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  umai.allocationSize = ureq.size;
+  umai.memoryTypeIndex = find_memory_type(
+      s, ureq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  check(vkAllocateMemory(s.device, &umai, nullptr, &s.ubo_memory), "ubo memory");
+  check(vkBindBufferMemory(s.device, s.ubo, s.ubo_memory, 0), "ubo bind");
+  check(vkMapMemory(s.device, s.ubo_memory, 0, VK_WHOLE_SIZE, 0,
+                    (void **)&s.ubo_ptr),
+        "ubo map");
+
+  VkDescriptorBufferInfo dbi{s.ubo, 0, 64};
+  VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  wds.dstSet = s.desc_set;
+  wds.dstBinding = 0;
+  wds.descriptorCount = 1;
+  wds.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  wds.pBufferInfo = &dbi;
+  vkUpdateDescriptorSets(s.device, 1, &wds, 0, nullptr);
+
+  VkPipelineShaderStageCreateInfo stages[2]{};
+  stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+  stages[0].module = vert;
+  stages[0].pName = "main";
+  stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+  stages[1].module = frag;
+  stages[1].pName = "main";
+
+  VkVertexInputBindingDescription vbd{0, sizeof(VkVertex),
+                                      VK_VERTEX_INPUT_RATE_VERTEX};
+  VkVertexInputAttributeDescription vad[2]{};
+  vad[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VkVertex, pos)};
+  vad[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VkVertex, col)};
+  VkPipelineVertexInputStateCreateInfo vin{
+      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  vin.vertexBindingDescriptionCount = 1;
+  vin.pVertexBindingDescriptions = &vbd;
+  vin.vertexAttributeDescriptionCount = 2;
+  vin.pVertexAttributeDescriptions = vad;
+
+  VkPipelineInputAssemblyStateCreateInfo ia{
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+  ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+  VkPipelineViewportStateCreateInfo vp{
+      VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+  vp.viewportCount = 1;
+  vp.scissorCount = 1;
+
+  VkPipelineRasterizationStateCreateInfo rs{
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+  rs.polygonMode = VK_POLYGON_MODE_FILL;
+  rs.cullMode = VK_CULL_MODE_NONE;
+  rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+  rs.lineWidth = 1.0f;
+
+  VkPipelineMultisampleStateCreateInfo ms{
+      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+  ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+  VkPipelineColorBlendAttachmentState cba{};
+  cba.colorWriteMask = 0xF;
+  VkPipelineColorBlendStateCreateInfo cb{
+      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+  cb.attachmentCount = 1;
+  cb.pAttachments = &cba;
+
+  VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo ds{
+      VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+  ds.dynamicStateCount = 2;
+  ds.pDynamicStates = dyn;
+
+  VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+  gp.stageCount = 2;
+  gp.pStages = stages;
+  gp.pVertexInputState = &vin;
+  gp.pInputAssemblyState = &ia;
+  gp.pViewportState = &vp;
+  gp.pRasterizationState = &rs;
+  gp.pMultisampleState = &ms;
+  gp.pColorBlendState = &cb;
+  gp.pDynamicState = &ds;
+  gp.layout = s.pipeline_layout;
+  gp.renderPass = s.efb_pass;
+  gp.subpass = 0;
+  check(vkCreateGraphicsPipelines(s.device, VK_NULL_HANDLE, 1, &gp, nullptr,
+                                  &s.pipeline),
+        "graphics pipeline");
+
+  vkDestroyShaderModule(s.device, vert, nullptr);
+  vkDestroyShaderModule(s.device, frag, nullptr);
+  return true;
+}
+
+void append_vertex(VulkanState &s, const VertexData &v) {
+  if (!s.vb_ptr) return;
+  if ((VkDeviceSize)(s.vb_used + 1) * sizeof(VkVertex) > s.vb_capacity) return;
+  VkVertex *dst = static_cast<VkVertex *>(s.vb_ptr) + s.vb_used;
+  dst->pos[0] = v.pos[0];
+  dst->pos[1] = v.pos[1];
+  dst->pos[2] = v.pos[2];
+  if (v.has_color) {
+    dst->col[0] = v.color[0];
+    dst->col[1] = v.color[1];
+    dst->col[2] = v.color[2];
+    dst->col[3] = v.color[3];
+  } else {
+    dst->col[0] = dst->col[1] = dst->col[2] = dst->col[3] = 1.0f;
+  }
+  ++s.vb_used;
+}
+
+// Same primitive expansion as the GL renderer's EmitPrimitive.
+void append_draw(VulkanState &s, const GXCommand &c) {
+  const auto &v = c.vertices;
+  const size_t n = v.size();
+  if (n < 3) return;
+  const uint32_t first = s.vb_used;
+  switch (c.prim_type) {
+  case 0x80:
+    for (size_t i = 0; i + 3 < n; i += 4) {
+      append_vertex(s, v[i]); append_vertex(s, v[i + 1]); append_vertex(s, v[i + 2]);
+      append_vertex(s, v[i + 2]); append_vertex(s, v[i + 3]); append_vertex(s, v[i]);
+    }
+    break;
+  case 0x90:
+    for (const auto &vtx : v) append_vertex(s, vtx);
+    break;
+  case 0x98:
+    for (size_t i = 2; i < n; ++i) {
+      if (i & 1) {
+        append_vertex(s, v[i - 1]); append_vertex(s, v[i - 2]); append_vertex(s, v[i]);
+      } else {
+        append_vertex(s, v[i - 2]); append_vertex(s, v[i - 1]); append_vertex(s, v[i]);
+      }
+    }
+    break;
+  case 0xA0:
+    for (size_t i = 1; i + 1 < n; ++i) {
+      append_vertex(s, v[0]); append_vertex(s, v[i]); append_vertex(s, v[i + 1]);
+    }
+    break;
+  default:
+    return;
+  }
+  const uint32_t count = s.vb_used - first;
+  if (count) s.draws.push_back({first, count});
+}
+
 bool init_once(VulkanState &s) {
   if (s.inited) return true;
   if (!s.window) return false;
@@ -428,6 +692,7 @@ bool init_once(VulkanState &s) {
   check(vkCreateFence(s.device, &fci, nullptr, &s.fence), "fence");
 
   if (!create_efb(s)) return false;
+  if (!create_pipeline(s)) return false;
   if (!create_swapchain(s)) return false;
 
   VkPhysicalDeviceProperties p;
@@ -469,6 +734,28 @@ void record_present(VulkanState &s, uint32_t image_index) {
   VkClearValue clear{};
   clear.color = {{cc[0] / 255.f, cc[1] / 255.f, cc[2] / 255.f, cc[3] / 255.f}};
 
+  if (s.draws.empty() && std::getenv("NWII_VK_DEBUG_TRIANGLE")) {
+    // Fixed clip-space triangle: proves the pipeline path without depending on
+    // any GX decode.
+    const float verts[3][7] = {
+        {-0.6f, -0.5f, 0.0f, 1.0f, 0.2f, 0.2f, 1.0f},
+        {0.6f, -0.5f, 0.0f, 0.2f, 1.0f, 0.2f, 1.0f},
+        {0.0f, 0.6f, 0.0f, 1.0f, 1.0f, 0.2f, 1.0f},
+    };
+    VkVertex *dst = static_cast<VkVertex *>(s.vb_ptr);
+    for (int i = 0; i < 3; ++i) {
+      dst[i].pos[0] = verts[i][0];
+      dst[i].pos[1] = verts[i][1];
+      dst[i].pos[2] = verts[i][2];
+      dst[i].col[0] = verts[i][3];
+      dst[i].col[1] = verts[i][4];
+      dst[i].col[2] = verts[i][5];
+      dst[i].col[3] = verts[i][6];
+    }
+    s.vb_used = 3;
+    s.draws.push_back({0, 3});
+  }
+
   VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   rbi.renderPass = s.efb_pass;
   rbi.framebuffer = s.efb_framebuffer;
@@ -476,6 +763,22 @@ void record_present(VulkanState &s, uint32_t image_index) {
   rbi.clearValueCount = 1;
   rbi.pClearValues = &clear;
   vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+  if (!s.draws.empty()) {
+    float mvp[16];
+    compute_projection(mvp);
+    std::memcpy(s.ubo_ptr, mvp, sizeof(mvp));
+    VkViewport viewport{0.0f, 0.0f, (float)kEfbWidth, (float)kEfbHeight, 0.0f, 1.0f};
+    VkRect2D scissor{{0, 0}, {kEfbWidth, kEfbHeight}};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &s.vb, &offset);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            s.pipeline_layout, 0, 1, &s.desc_set, 0, nullptr);
+    for (const auto &d : s.draws)
+      vkCmdDraw(cmd, d.count, 1, d.first, 0);
+  }
   vkCmdEndRenderPass(cmd);
 
   VkImage sc = s.images[image_index];
@@ -530,8 +833,16 @@ public:
   }
 
   void Render(const std::vector<GXCommand> &commands) override {
-    g_vk.commands_seen += commands.size();
-    init_once(g_vk);
+    VulkanState &s = g_vk;
+    if (!init_once(s)) return;
+    s.commands_seen += commands.size();
+    s.vb_used = 0;
+    s.draws.clear();
+    // The debug triangle replaces the frame's draws so the pipeline path is
+    // tested in isolation from GX decoding.
+    if (std::getenv("NWII_VK_DEBUG_TRIANGLE")) return;
+    for (const auto &c : commands)
+      if (c.type == GXCommandType::DrawPrimitive) append_draw(s, c);
   }
 
   void Present() override {
