@@ -61,6 +61,7 @@ add_library(nwiiruntime STATIC
     src/hle/gx/renderer_factory.cpp
     src/hle/gx/tev_shader_gen.cpp
     src/hle/texture_cache_gl.cpp
+    src/hle/gx/texture_decode.cpp
     src/hle/ax.cpp
     src/hle/ax_hle.cpp
     src/hle/bink_video.cpp
