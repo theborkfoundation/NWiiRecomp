@@ -105,6 +105,40 @@ takes, not a direct SDL window. `journalctl -u weston-kiosk -f` follows it.
   so there is no visible output — measurement only. It renders for real
   (`efb_nonblack=307196/307200`; `SDL_VIDEO_OFFSCREEN_SAVE_FRAMES=1` writes
   frames) at 1024x768.
+- **Capture the kiosk's output with `grim`, not VNC.** The kiosk exports
+  `wayland-kiosk`; `XDG_RUNTIME_DIR=/run/user/<uid> WAYLAND_DISPLAY=wayland-kiosk
+  grim /tmp/shot.png` reads the composited frame through wlr-screencopy. A
+  one-shot RFB grab is not a screenshot: wayvnc answers every fresh client with
+  the last buffer it rendered for an attached client, so consecutive grabs come
+  back byte-identical — even across a `swaymsg '[app_id="…"] fullscreen toggle'`
+  — while the game is visibly running. A VNC viewer left connected is live; a
+  single grab is not evidence.
+
+### Running a build on a bed
+
+Start the game in a transient user unit, not a bare shell: the run then survives
+the ssh session, owns one cgroup with the memory cap, and leaves status and
+journal behind.
+
+```sh
+ssh opiz3 'export XDG_RUNTIME_DIR=/run/user/1001 \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus
+  systemd-run --user --unit=nwii-test \
+    --working-directory=/home/bachnx/nwii-test \
+    --property=MemoryMax=1G --property=MemorySwapMax=0 \
+    --setenv=XDG_RUNTIME_DIR=/run/user/1001 \
+    --setenv=WAYLAND_DISPLAY=wayland-kiosk \
+    --setenv=SDL_VIDEODRIVER=wayland \
+    /home/bachnx/nwii-test/run.sh'
+```
+
+From ssh the user manager needs `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`
+passed explicitly, and the unit only outlives the session where linger is enabled
+(`loginctl enable-linger`). `systemctl --user show nwii-test -p MemoryPeak
+-p NRestarts` is the memory check — SOJE41 settles around 600-720 MB, so 1G is
+comfortable — and `systemctl --user stop nwii-test` removes the transient unit.
+Confirm the cap binds on a new bed before trusting it: a throwaway unit with
+`--property=MemoryMax=64M` and a 256 MB allocation must come back `oom-kill`.
 
 ### Profiling
 
