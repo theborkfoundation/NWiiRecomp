@@ -8,6 +8,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -619,7 +620,8 @@ void append_vertex(VulkanState &s, const VertexData &v) {
   dst->pos[0] = v.pos[0];
   dst->pos[1] = v.pos[1];
   dst->pos[2] = v.pos[2];
-  if (v.has_color) {
+  static const bool solid = std::getenv("NWII_VK_SOLID") != nullptr;
+  if (v.has_color && !solid) {
     dst->col[0] = v.color[0];
     dst->col[1] = v.color[1];
     dst->col[2] = v.color[2];
@@ -665,6 +667,54 @@ void append_draw(VulkanState &s, const GXCommand &c) {
   }
   const uint32_t count = s.vb_used - first;
   if (count) s.draws.push_back({first, count});
+}
+
+// NWII_VK_DRAWS: describe the frame the Vulkan backend was handed. Positions
+// are printed in the space the parser produced (view space for pre_xf draws);
+// the bounding box distinguishes "geometry is somewhere else" from "colour is
+// wrong" without another capture.
+void report_draws(const std::vector<GXCommand> &commands) {
+  static auto last = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count() < 1000)
+    return;
+  last = now;
+
+  size_t draws = 0, verts = 0, coloured = 0, pre_xf = 0;
+  int types[256] = {0};
+  float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+  for (const auto &c : commands) {
+    if (c.type != GXCommandType::DrawPrimitive) continue;
+    ++draws;
+    types[c.prim_type & 0xFF]++;
+    verts += c.vertices.size();
+    for (const auto &v : c.vertices) {
+      if (v.has_color) ++coloured;
+      if (v.pre_xf) ++pre_xf;
+      for (int i = 0; i < 3; ++i) {
+        lo[i] = std::min(lo[i], v.pos[i]);
+        hi[i] = std::max(hi[i], v.pos[i]);
+      }
+    }
+  }
+  std::cout << "[VK] frame: draws=" << draws << " verts=" << verts
+            << " coloured=" << coloured << " pre_xf=" << pre_xf
+            << " projSet=" << (int)nwii::runtime::gx::g_state.projSet
+            << " projType=" << nwii::runtime::gx::g_state.projType;
+  for (int t = 0; t < 256; ++t)
+    if (types[t]) std::cout << " prim0x" << std::hex << t << std::dec << "=" << types[t];
+  if (verts)
+    std::cout << " pos=[" << lo[0] << "," << lo[1] << "," << lo[2] << "]..["
+              << hi[0] << "," << hi[1] << "," << hi[2] << "]";
+  for (const auto &c : commands) {
+    if (c.type == GXCommandType::DrawPrimitive && c.vertices.size()) {
+      const auto &v = c.vertices[0];
+      std::cout << " first_col=" << v.color[0] << "," << v.color[1] << ","
+                << v.color[2] << "," << v.color[3];
+      break;
+    }
+  }
+  std::cout << std::endl;
 }
 
 bool init_once(VulkanState &s) {
@@ -843,6 +893,7 @@ public:
     if (std::getenv("NWII_VK_DEBUG_TRIANGLE")) return;
     for (const auto &c : commands)
       if (c.type == GXCommandType::DrawPrimitive) append_draw(s, c);
+    if (std::getenv("NWII_VK_DRAWS")) report_draws(commands);
   }
 
   void Present() override {
