@@ -11,6 +11,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -135,6 +136,11 @@ struct VulkanState {
   VkShaderModule vert_module = VK_NULL_HANDLE;
   VkShaderModule frag_module = VK_NULL_HANDLE;
   VkPhysicalDeviceProperties props{};
+
+  VkBuffer shot_buffer = VK_NULL_HANDLE;
+  VkDeviceMemory shot_memory = VK_NULL_HANDLE;
+  bool shot_pending = false;
+  int shot_index = 0;
 
   uint64_t frames = 0;
   uint64_t commands_seen = 0;
@@ -543,6 +549,62 @@ VkRect2D letterbox(VkExtent2D dst) {
   r.extent = {w, h};
   r.offset = {(int32_t)((dst.width - w) / 2), (int32_t)((dst.height - h) / 2)};
   return r;
+}
+
+// Same contract as the GL path's NWII_SCREENSHOT: frames are numbered per
+// present, so two backends capturing the same index capture the same guest
+// frame.
+struct ShotConfig {
+  const char *prefix;
+  int every, from, to;
+};
+
+const ShotConfig &shot_config() {
+  static const ShotConfig cfg = []() {
+    ShotConfig c{std::getenv("NWII_SCREENSHOT"), 300, 0, 0x7fffffff};
+    if (const char *e = std::getenv("NWII_SHOT_EVERY")) {
+      int v = std::atoi(e);
+      if (v > 0) c.every = v;
+    }
+    if (const char *e = std::getenv("NWII_SHOT_FROM")) c.from = std::atoi(e);
+    if (const char *e = std::getenv("NWII_SHOT_TO")) c.to = std::atoi(e);
+    return c;
+  }();
+  return cfg;
+}
+
+void write_bmp(const char *path, const uint8_t *rgba, int w, int h) {
+  FILE *f = std::fopen(path, "wb");
+  if (!f) return;
+  const uint32_t row = (uint32_t)w * 3u;
+  const uint32_t pad = (4u - (row & 3u)) & 3u;
+  const uint32_t size = (row + pad) * (uint32_t)h;
+  uint8_t head[54] = {0};
+  const uint32_t file_size = 54u + size;
+  const uint32_t data_offset = 54u;
+  const uint32_t dib_size = 40u;
+  const int32_t width = w, height = h;
+  const uint16_t planes = 1, bpp = 24;
+  head[0] = 'B'; head[1] = 'M';
+  std::memcpy(&head[2], &file_size, 4);
+  std::memcpy(&head[10], &data_offset, 4);
+  std::memcpy(&head[14], &dib_size, 4);
+  std::memcpy(&head[18], &width, 4);
+  std::memcpy(&head[22], &height, 4);
+  std::memcpy(&head[26], &planes, 2);
+  std::memcpy(&head[28], &bpp, 2);
+  std::memcpy(&head[34], &size, 4);
+  std::fwrite(head, 1, sizeof(head), f);
+  const uint8_t zero[3] = {0, 0, 0};
+  for (int y = h - 1; y >= 0; --y) {
+    const uint8_t *p = rgba + (size_t)y * w * 4;
+    for (int x = 0; x < w; ++x) {
+      const uint8_t bgr[3] = {p[x * 4 + 2], p[x * 4 + 1], p[x * 4 + 0]};
+      std::fwrite(bgr, 1, 3, f);
+    }
+    if (pad) std::fwrite(zero, 1, pad, f);
+  }
+  std::fclose(f);
 }
 
 void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
@@ -993,6 +1055,35 @@ void record_present(VulkanState &s, uint32_t image_index) {
   }
   vkCmdEndRenderPass(cmd);
 
+  const ShotConfig &shots = shot_config();
+  ++s.shot_index;
+  s.shot_pending = shots.prefix && s.shot_index >= shots.from &&
+                   s.shot_index <= shots.to &&
+                   (s.shot_index % shots.every) == 0;
+  if (s.shot_pending) {
+    if (!s.shot_buffer) {
+      VkBufferCreateInfo sbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+      sbci.size = (VkDeviceSize)kEfbWidth * kEfbHeight * 4;
+      sbci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      check(vkCreateBuffer(s.device, &sbci, nullptr, &s.shot_buffer), "shot buffer");
+      VkMemoryRequirements sreq;
+      vkGetBufferMemoryRequirements(s.device, s.shot_buffer, &sreq);
+      VkMemoryAllocateInfo smai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      smai.allocationSize = sreq.size;
+      smai.memoryTypeIndex = find_memory_type(
+          s, sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+      check(vkAllocateMemory(s.device, &smai, nullptr, &s.shot_memory), "shot mem");
+      check(vkBindBufferMemory(s.device, s.shot_buffer, s.shot_memory, 0),
+            "shot bind");
+    }
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kEfbWidth, kEfbHeight, 1};
+    vkCmdCopyImageToBuffer(cmd, s.efb_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           s.shot_buffer, 1, &region);
+  }
+
   VkImage sc = s.images[image_index];
   image_barrier(cmd, sc, VK_IMAGE_ASPECT_COLOR_BIT,
                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1218,6 +1309,18 @@ public:
     if (vkQueueSubmit(s.queue, 1, &si, s.fence) != VK_SUCCESS) return;
     vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, 1000000000ull);
     vkResetFences(s.device, 1, &s.fence);
+    if (s.shot_pending) {
+      void *mapped = nullptr;
+      if (vkMapMemory(s.device, s.shot_memory, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+          VK_SUCCESS) {
+        std::string path = std::string(shot_config().prefix) + "_" +
+                           std::to_string(s.shot_index) + ".bmp";
+        write_bmp(path.c_str(), static_cast<const uint8_t *>(mapped), kEfbWidth,
+                  kEfbHeight);
+        vkUnmapMemory(s.device, s.shot_memory);
+      }
+      s.shot_pending = false;
+    }
     for (const auto &u : s.uploads) {
       vkDestroyBuffer(s.device, u.buffer, nullptr);
       vkFreeMemory(s.device, u.memory, nullptr);
