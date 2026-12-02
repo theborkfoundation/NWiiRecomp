@@ -14,7 +14,8 @@ enum class Platform {
 
 enum class Backend {
     OpenGL,
-    OpenGLES
+    OpenGLES,
+    Vulkan
 };
 
 struct GameProfile {

@@ -213,6 +213,9 @@ int main(int argc, char **argv) {
   const bool gles_requested =
       nwii::runtime::Config::get().backend ==
       nwii::runtime::Backend::OpenGLES;
+  const bool vulkan_backend =
+      nwii::runtime::Config::get().backend ==
+      nwii::runtime::Backend::Vulkan;
   // The periodic [STAT] probe reads the EFB back to the CPU (1.2 MB) and
   // scans every pixel; glReadPixels also stalls the pipeline. That is costly on
   // low-end devices, so the probe is opt-in via NWII_STATS=1.
@@ -305,7 +308,8 @@ int main(int argc, char **argv) {
     }
     uint32_t window_flags = (hidden_window ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN) |
                             SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-                            SDL_WINDOW_OPENGL;
+                            (vulkan_backend ? SDL_WINDOW_VULKAN
+                                            : SDL_WINDOW_OPENGL);
     window = SDL_CreateWindow("NWiiRecomp", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                               nwii::runtime::Config::get().window_width,
                               nwii::runtime::Config::get().window_height,
@@ -325,6 +329,7 @@ int main(int argc, char **argv) {
     
     extern void GX_SetWindow(void *);
     GX_SetWindow(window);
+    if (!vulkan_backend) {
     gl_ctx = SDL_GL_CreateContext(window);
     if (!gl_ctx) {
       std::cerr << "SDL_GL_CreateContext failed for "
@@ -423,6 +428,9 @@ int main(int argc, char **argv) {
                    "with NWII_HIDDEN_WINDOW=1 for capture runs.\n";
     }
     
+    }
+
+    if (!vulkan_backend) {
     glGenFramebuffers(1, &efb_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
     glGenTextures(1, &efb_tex);
@@ -470,6 +478,8 @@ int main(int argc, char **argv) {
         !xfb_blit_init(xfb_blit, gles_requested))
       std::cerr << "[XFB] disabling XFB present path (init failed)"
                 << std::endl;
+
+    }
 
     // Hidden capture runs must not make noise on the host: a test run and the
     // windowed session would otherwise fight over the audio device.
@@ -1094,7 +1104,7 @@ int main(int argc, char **argv) {
 
       nwii::runtime::input::InputManager::get().update();
 
-      if (!headless) {
+      if (!headless && !vulkan_backend) {
         glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
         glViewport(0, 0, 640, 480);
       }
@@ -1106,7 +1116,7 @@ int main(int argc, char **argv) {
         xfb_addr = nwii::runtime::hw::g_vi_top_field_base;
       }
 
-      if (xfb_addr && xw && xh && xw <= 720 && xh <= 576 && std::getenv("NWII_XFB") && !headless) {
+      if (xfb_addr && xw && xh && xw <= 720 && xh <= 576 && std::getenv("NWII_XFB") && !headless && !vulkan_backend) {
         xfb_px.resize((size_t)xw * xh * 4);
         auto clamp8 = [](float v) -> unsigned char { return (unsigned char)(v < 0 ? 0 : v > 255 ? 255 : v); };
         for (unsigned y = 0; y < xh; ++y) {
@@ -1154,7 +1164,9 @@ int main(int argc, char **argv) {
         if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >=
             5) {
           t0 = now;
-          if (stats_enabled) {
+          // The periodic readback needs the GL EFB; the Vulkan backend has no
+          // EFB image to read yet, so the counters keep running without it.
+          if (stats_enabled && !vulkan_backend) {
             extern uint64_t g_stat_frames, g_stat_draws;
             extern uint64_t g_stat_parse_us, g_stat_render_us;
             extern uint64_t nwii_stat_hash0(), nwii_stat_shaders();
@@ -1245,7 +1257,14 @@ int main(int argc, char **argv) {
         }
       }
 
-      if (!headless) {
+      if (!headless && vulkan_backend) {
+        extern void GX_Present();
+        GX_Present();
+        // Same frame counter as the GL path, so NWII_PERF CSVs stay comparable
+        // once Vulkan draws land. The overlay itself is GL-only for now.
+        nwii::runtime::perf::on_present();
+      }
+      if (!headless && !vulkan_backend) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         int draw_w = 0, draw_h = 0;
         SDL_GL_GetDrawableSize(window, &draw_w, &draw_h);
@@ -1549,7 +1568,7 @@ int main(int argc, char **argv) {
 
     if (!headless) {
       if (audio_dev > 0) SDL_CloseAudioDevice(audio_dev);
-      SDL_GL_DeleteContext(gl_ctx);
+      if (gl_ctx) SDL_GL_DeleteContext(gl_ctx);
       SDL_DestroyWindow(window);
       SDL_Quit();
     }

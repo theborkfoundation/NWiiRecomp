@@ -28,11 +28,22 @@ GXState nwii::runtime::gx::g_state = {};
 static std::unique_ptr<nwii::runtime::gx::IRenderer> g_renderer = nullptr;
 static void* g_window = nullptr;
 
-void GX_SetWindow(void* window) { g_window = window; }
+void GX_SetWindow(void* window) {
+    g_window = window;
+    // The Vulkan backend needs the SDL window to create its surface; the GL
+    // renderer only stores it.
+    if (g_renderer) g_renderer->Initialize(window);
+}
 
 void GX_Init() {
     g_renderer = nwii::runtime::gx::IRenderer::Create();
-    if (g_renderer) g_renderer->Initialize(nullptr);
+    if (g_renderer) g_renderer->Initialize(g_window);
+}
+
+// Present through the renderer. Only the Vulkan backend implements this today;
+// the GL path presents from main.cpp and RendererGL::Present stays empty.
+void GX_Present() {
+    if (g_renderer) g_renderer->Present();
 }
 
 namespace nwii::runtime {
@@ -366,7 +377,7 @@ void ProcessGXFifo() {
     if (g_window) {
         if (!g_renderer) {
             g_renderer = nwii::runtime::gx::IRenderer::Create();
-            g_renderer->Initialize(nullptr);
+            g_renderer->Initialize(g_window);
         }
         if (g_renderer) {
             auto r0 = std::chrono::steady_clock::now();

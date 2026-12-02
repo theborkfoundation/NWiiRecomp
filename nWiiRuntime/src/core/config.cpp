@@ -44,6 +44,9 @@ void Config::load(const std::string& filepath) {
             if (name == "opengles") {
                 backend = Backend::OpenGLES;
                 std::cout << "[Config] Backend set to OpenGL ES." << std::endl;
+            } else if (name == "vulkan") {
+                backend = Backend::Vulkan;
+                std::cout << "[Config] Backend set to Vulkan." << std::endl;
             } else if (name == "opengl") {
                 backend = Backend::OpenGL;
                 std::cout << "[Config] Backend set to OpenGL." << std::endl;

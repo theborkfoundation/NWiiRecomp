@@ -37,6 +37,19 @@ if(NOT EXISTS "${NWII_SYSROOT}/usr/include/SDL2/SDL.h")
         "Run: tools/ubuntu-sysroot.py")
 endif()
 
+# zig targets an older glibc than the sysroot's own libraries assume: the noble
+# Vulkan loader references __isoc23_* (GLIBC_2.38) and dlopen (GLIBC_2.34),
+# which the default target cannot resolve. Name the target image's glibc when a
+# sysroot library needs it; Vulkan builds do.
+set(NWII_GLIBC "" CACHE STRING
+    "glibc version for the zig target, e.g. 2.39 (empty keeps zig's default)")
+if(NWII_GLIBC)
+    string(APPEND CMAKE_C_FLAGS_INIT
+        " --target=aarch64-linux-gnu.${NWII_GLIBC}")
+    string(APPEND CMAKE_CXX_FLAGS_INIT
+        " --target=aarch64-linux-gnu.${NWII_GLIBC}")
+endif()
+
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
 

@@ -132,6 +132,28 @@ else()
     target_compile_definitions(nwiiruntime PUBLIC NWII_ENABLE_GLES=0)
 endif()
 
+# Native Vulkan backend. Opt-in at build time so GL-only builds carry no Vulkan
+# dependency; a binary built without it refuses backend = "Vulkan" instead of
+# falling back. Bring-up only for now: it owns the instance, surface and
+# swapchain and presents a cleared EFB, with GX draws not yet implemented.
+option(NWII_ENABLE_VULKAN "Enable the native Vulkan rendering backend" OFF)
+if(NWII_ENABLE_VULKAN)
+    find_path(NWII_VULKAN_INCLUDE vulkan/vulkan.h PATH_SUFFIXES ${_av_multiarch})
+    find_library(NWII_VULKAN_LIBRARY vulkan PATH_SUFFIXES ${_av_multiarch})
+    if(NOT NWII_VULKAN_INCLUDE OR NOT NWII_VULKAN_LIBRARY)
+        message(FATAL_ERROR
+            "NWII_ENABLE_VULKAN=ON but vulkan/vulkan.h or libvulkan was not "
+            "found. Install libvulkan-dev in the sysroot / on the build host.")
+    endif()
+    target_sources(nwiiruntime PRIVATE src/hle/gx/renderer_vulkan.cpp)
+    target_include_directories(nwiiruntime PRIVATE ${NWII_VULKAN_INCLUDE})
+    target_link_libraries(nwiiruntime PUBLIC ${NWII_VULKAN_LIBRARY})
+    target_compile_definitions(nwiiruntime PUBLIC NWII_ENABLE_VULKAN=1)
+    message(STATUS "Vulkan backend: ${NWII_VULKAN_LIBRARY}")
+else()
+    target_compile_definitions(nwiiruntime PUBLIC NWII_ENABLE_VULKAN=0)
+endif()
+
 # macOS has no native OpenGL ES driver; ANGLE supplies ES 3.0 on top of Metal.
 # SDL loads libEGL/libGLESv2 dynamically by name, so point it at the chosen
 # distribution at build time. The runtime only sets SDL's driver paths when the

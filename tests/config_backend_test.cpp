@@ -47,6 +47,13 @@ int main() {
   config.load(cfg.string());
   CHECK(config.backend == Backend::OpenGL);
 
+  for (const char *value : {"Vulkan", "vulkan", "VULKAN"}) {
+    load_backend(cfg, value);
+    config.backend = Backend::OpenGLES;
+    config.load(cfg.string());
+    CHECK(config.backend == Backend::Vulkan);
+  }
+
   load_backend(cfg, "something-else");
   config.backend = Backend::OpenGLES;
   config.load(cfg.string());
