@@ -215,13 +215,29 @@ bool create_instance(VulkanState &s) {
     return false;
   }
 
+  // Portability drivers (MoltenVK) need both the extension and the
+  // enumerate-portability flag, or instance creation fails with
+  // VK_ERROR_INCOMPATIBLE_DRIVER.
+  uint32_t avail = 0;
+  bool portability = false;
+  if (vkEnumerateInstanceExtensionProperties(nullptr, &avail, nullptr) == VK_SUCCESS && avail) {
+    std::vector<VkExtensionProperties> props(avail);
+    if (vkEnumerateInstanceExtensionProperties(nullptr, &avail, props.data()) == VK_SUCCESS) {
+      for (uint32_t i = 0; i < avail; ++i)
+        if (std::strcmp(props[i].extensionName, "VK_KHR_portability_enumeration") == 0)
+          portability = true;
+    }
+  }
+  if (portability) exts.push_back("VK_KHR_portability_enumeration");
+
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.pApplicationName = "NWiiRecomp";
   app.apiVersion = VK_API_VERSION_1_0;
   VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ci.pApplicationInfo = &app;
-  ci.enabledExtensionCount = ext_count;
+  ci.enabledExtensionCount = (uint32_t)exts.size();
   ci.ppEnabledExtensionNames = exts.data();
+  if (portability) ci.flags |= 0x00000001u;  // ENUMERATE_PORTABILITY_BIT_KHR
   check(vkCreateInstance(&ci, nullptr, &s.instance), "vkCreateInstance");
   return true;
 }
