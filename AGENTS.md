@@ -82,27 +82,29 @@ itself only with `NWII_MAX_SECONDS`).
 | RAM | 961 MiB | 1986 MiB + zram |
 | OS | Ubuntu 22.04.5, kernel 5.15.0-203 | Ubuntu 24.04.5, kernel 6.1.31-sun50iw9 |
 | GPU | virtio-gpu, no virgl | Mali-G31 Bifrost (panfrost) |
-| Renderer | llvmpipe | llvmpipe via Weston; panfrost via `offscreen` |
+| Renderer | llvmpipe | panfrost (Mali-G31) via the kiosk |
 
-Both run **Weston kiosk on tty1** as a boot service, so the game is a Wayland
-client through the compositor's EGL/GLES stack — the path a consumer device
-takes, not a direct SDL window. `journalctl -u weston-kiosk -f` follows it.
+Both run the same **sway kiosk** — `sway-vnc-kiosk.service`, a user unit with
+lingering enabled, on the headless backend with wayvnc — so the game is a Wayland
+client through the compositor's EGL/GLES stack, the path a consumer device takes,
+not a direct SDL window. `journalctl --user -u sway-vnc-kiosk -f` follows it.
 
-- **VM display size is fixed at 640x480** (`weston.ini` `Virtual-1`, matching
-  `-device virtio-gpu-pci,xres=640,yres=480`). A larger CRTC is scaled to 50%
-  inside that window and looks half-size. Check the mode in
+- **VM display size is fixed at 640x480** (`sway.conf`'s `output * resolution`
+  line, matching `-device virtio-gpu-pci,xres=640,yres=480`). A larger CRTC is
+  scaled to 50% inside that window and looks half-size. Check the mode in
   `/sys/kernel/debug/dri/0/state`, not `/sys/class/graphics/fb0/virtual_size`
   (the boot console, which never follows the scanout).
-- **The board's Weston is on the VNC backend, which composites in Pixman**, so
-  the `wayland-kiosk` socket only offers llvmpipe and all GX rasterization runs
-  on the A53s. The Mali-G31 is functional (`eglinfo` on GBM/surfaceless) but no
-  GPU-capable Wayland surface is exported; `MESA_LOADER_DRIVER_OVERRIDE` changes
-  nothing. `kmsdrm` is unavailable in this SDL2 build. Samples under
-  `llvmpipe-*`, `libgallium`, `[JIT] tid` and `libEGL_mesa` are software
-  rasterization, not guest CPU.
-- **`SDL_VIDEODRIVER=offscreen ./run.sh` is the only way to reach the real
-  Mali-G31.** It creates an EGL context on the device and presents to a pbuffer,
-  so there is no visible output — measurement only. It renders for real
+- **The board's kiosk hands clients the Mali-G31, not llvmpipe.** `eglinfo` on
+  `wayland-kiosk` and the runtime's own `[GL]` line both report `Mali-G31
+  (Panfrost) | OpenGL ES 3.1`, and the running process holds `renderD128` fds.
+  The kiosk still logs `Failed to get backend DRM FD`, so linux-dmabuf sharing is
+  off, but that does not force software rendering. The llvmpipe baselines below
+  predate this kiosk and no longer describe it. `kmsdrm` is unavailable in this
+  SDL2 build. Samples under `llvmpipe-*`, `libgallium`, `[JIT] tid` and
+  `libEGL_mesa` are software rasterization, not guest CPU.
+- **`SDL_VIDEODRIVER=offscreen ./run.sh` renders without presenting.** It creates
+  an EGL context on the device and presents to a pbuffer, so there is no visible
+  output — measurement only. It renders for real
   (`efb_nonblack=307196/307200`; `SDL_VIDEO_OFFSCREEN_SAVE_FRAMES=1` writes
   frames) at 1024x768.
 - **Capture the kiosk's output with `grim`, not VNC.** The kiosk exports
@@ -161,7 +163,7 @@ the on-screen overlay. The column order is the header the runtime writes
 
   ```sh
   ssh vm 'cd ~/nwii-test && sudo env XDG_RUNTIME_DIR=/run/user/1000 \
-    WAYLAND_DISPLAY=wayland-0 SDL_VIDEODRIVER=wayland \
+    WAYLAND_DISPLAY=wayland-kiosk SDL_VIDEODRIVER=wayland \
     NWII_AUTOADVANCE=1 NWII_MAX_SECONDS=25 \
     perf record -e cpu-clock -o /tmp/p.data -- ./RaymanOrigins ./game ./config_gpu.toml'
   ssh vm 'sudo perf report -i /tmp/p.data --stdio -g none --sort symbol'
@@ -177,7 +179,9 @@ the on-screen overlay. The column order is the header the runtime writes
   (`/usr/lib/linux-tools/6.8.0-149-generic/perf`), which takes `-F 299 -g` and
   records unprivileged — do not wrap it in `sudo`.
 
-Baselines (Orange Pi Zero 3, llvmpipe, 640x480, vsync on, steady state):
+Baselines (Orange Pi Zero 3, llvmpipe, 640x480, vsync on, steady state — the
+current kiosk hands out panfrost, so these describe the software path only and
+need re-measuring on anything else):
 
 | Config | fps | guest MIPS | parse_ms | render_ms |
 | :--- | :--- | :--- | :--- | :--- |
@@ -283,7 +287,7 @@ Each of these cost real debugging time:
   never reaches the CSV sampler. Run it under `timeout -s KILL`.
 - A cold cache (`sudo sysctl vm.drop_caches=3`) shifts boot timings; compare like
   with like.
-- No screenshot protocol in the VM's Weston build, so verification is visual on
-  the qemu window or via the CSV counters.
+- No screenshot protocol in the VM's kiosk build, so capture with `grim` against
+  the kiosk socket (see Test beds) rather than from the qemu window.
 - `[graphics] backend = "OpenGL"` uses GLX; `"OpenGLES"` uses EGL. KMSDRM needs
   `SDL_VIDEODRIVER=kmsdrm` plus `video`/`render` group access and a free VT.
