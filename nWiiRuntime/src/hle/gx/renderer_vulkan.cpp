@@ -2,6 +2,8 @@
 #include "runtime/config.h"
 #include "runtime/gx_state.h"
 #include "runtime/gx/fifo_parser.h"
+#include "runtime/gx/texture_decode.h"
+#include "runtime/texture_cache_gl.h"
 #include "runtime/gx/vulkan_shaders.h"
 
 #include <SDL2/SDL.h>
@@ -18,6 +20,10 @@
 
 void GX_GetClearColor(unsigned char rgba[4]);
 
+namespace nwii::runtime {
+extern CPUContext *g_ctx_ptr;
+}
+
 namespace nwii::runtime::gx {
 namespace {
 
@@ -26,6 +32,17 @@ namespace {
 // still dropped, so the only content is that clear.
 constexpr uint32_t kEfbWidth = 640;
 constexpr uint32_t kEfbHeight = 480;
+
+// One uploaded GX texture: image, view, sampler and the descriptor that binds
+// them for a draw.
+struct TextureEntry {
+  VkImage image = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkImageView view = VK_NULL_HANDLE;
+  VkSampler sampler = VK_NULL_HANDLE;
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  uint32_t width = 0, height = 0, format = 0;
+};
 
 struct VulkanState {
   bool inited = false;
@@ -65,6 +82,9 @@ struct VulkanState {
   VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
   VkDescriptorSet desc_set = VK_NULL_HANDLE;
+  VkDescriptorSet white_set = VK_NULL_HANDLE;
+  TextureEntry white_texture;
+  std::unordered_map<uint64_t, TextureEntry> textures;
   VkPipeline pipeline = VK_NULL_HANDLE;
 
   VkBuffer vb = VK_NULL_HANDLE;
@@ -97,7 +117,11 @@ struct VulkanState {
       return k;
     }
   };
-  struct DrawRange { uint32_t first, count; DrawState state; };
+  struct DrawRange {
+    uint32_t first, count;
+    DrawState state;
+    VkDescriptorSet tex_set;
+  };
   std::vector<DrawRange> draws;
   std::unordered_map<uint64_t, VkPipeline> pipelines;
 
@@ -112,16 +136,18 @@ struct VulkanState {
 struct VkVertex {
   float pos[3];
   float col[4];
+  float uv[2];
 };
+
 
 // Same matrix the GL renderer uploads as `mvp` (column-major), so both backends
 // project identically.
 void compute_projection(float p[16]) {
-  const float *sp = nwii::runtime::gx::g_state.projection;
+  const float *sp = g_state.projection;
   for (int i = 0; i < 16; ++i) p[i] = 0.0f;
-  if (!nwii::runtime::gx::g_state.projSet) {
+  if (!g_state.projSet) {
     p[0] = p[5] = p[10] = p[15] = 1.0f;
-  } else if (nwii::runtime::gx::g_state.projType == 0) {
+  } else if (g_state.projType == 0) {
     p[0] = sp[0]; p[8] = sp[1];
     p[5] = sp[2]; p[9] = sp[3];
     p[10] = 2.0f * sp[4] - 1.0f; p[14] = 2.0f * sp[5];
@@ -555,14 +581,18 @@ bool create_pipeline(VulkanState &s) {
   VkShaderModule frag;
   check(vkCreateShaderModule(s.device, &fci, nullptr, &frag), "fragment module");
 
-  VkDescriptorSetLayoutBinding binding{};
-  binding.binding = 0;
-  binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-  binding.descriptorCount = 1;
-  binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+  VkDescriptorSetLayoutBinding bindings[2]{};
+  bindings[0].binding = 0;
+  bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  bindings[0].descriptorCount = 1;
+  bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+  bindings[1].binding = 1;
+  bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  bindings[1].descriptorCount = 1;
+  bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  dsl.bindingCount = 1;
-  dsl.pBindings = &binding;
+  dsl.bindingCount = 2;
+  dsl.pBindings = bindings;
   check(vkCreateDescriptorSetLayout(s.device, &dsl, nullptr, &s.set_layout),
         "descriptor set layout");
 
@@ -572,11 +602,13 @@ bool create_pipeline(VulkanState &s) {
   check(vkCreatePipelineLayout(s.device, &plci, nullptr, &s.pipeline_layout),
         "pipeline layout");
 
-  VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+  VkDescriptorPoolSize ps[2] = {
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096}};
   VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  pci.maxSets = 1;
-  pci.poolSizeCount = 1;
-  pci.pPoolSizes = &ps;
+  pci.maxSets = 4097;
+  pci.poolSizeCount = 2;
+  pci.pPoolSizes = ps;
   check(vkCreateDescriptorPool(s.device, &pci, nullptr, &s.desc_pool),
         "descriptor pool");
   VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -650,31 +682,193 @@ void append_vertex(VulkanState &s, const VertexData &v) {
   } else {
     dst->col[0] = dst->col[1] = dst->col[2] = dst->col[3] = 1.0f;
   }
+  if (v.has_tex[0]) {
+    dst->uv[0] = v.tex[0][0];
+    dst->uv[1] = v.tex[0][1];
+  } else {
+    dst->uv[0] = dst->uv[1] = 0.0f;
+  }
   ++s.vb_used;
 }
 
 // Same primitive expansion as the GL renderer's EmitPrimitive.
 VulkanState::DrawState snapshot_state() {
   VulkanState::DrawState st;
-  const uint32_t cm = nwii::runtime::gx::g_state.bp[0x41];
+  const uint32_t cm = g_state.bp[0x41];
   st.blend = (cm & 1) != 0;
   st.subtract = ((cm >> 11) & 1) != 0;
   st.dst_factor = (uint8_t)((cm >> 5) & 7);
   st.src_factor = (uint8_t)((cm >> 8) & 7);
-  const bool perspective = nwii::runtime::gx::g_state.projSet &&
-                           nwii::runtime::gx::g_state.projType == 0;
+  const bool perspective = g_state.projSet &&
+                           g_state.projType == 0;
   // Orthographic draws bypass depth, as in the GL renderer: the ortho depth
   // mapping is not faithful enough and stale depth displaces UI quads.
   if (perspective) {
-    st.depth_test = nwii::runtime::gx::g_state.zMode.enable != 0;
-    st.depth_write = nwii::runtime::gx::g_state.zMode.update != 0;
-    st.depth_func = nwii::runtime::gx::g_state.zMode.func;
+    st.depth_test = g_state.zMode.enable != 0;
+    st.depth_write = g_state.zMode.update != 0;
+    st.depth_func = g_state.zMode.func;
   } else {
     st.depth_test = false;
     st.depth_write = true;
   }
-  st.cull = nwii::runtime::gx::g_state.cullMode;
+  st.cull = g_state.cullMode;
   return st;
+}
+
+VkSamplerAddressMode wrap_mode(uint8_t m) {
+  switch (m & 3) {
+  case 1: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  case 2: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+  default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  }
+}
+
+// Upload RGBA8 pixels and bind them through a fresh descriptor set.
+bool upload_texture(VulkanState &s, TextureEntry &out, const void *pixels,
+                    uint32_t width, uint32_t height, uint8_t wrap_s,
+                    uint8_t wrap_t) {
+  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  bci.size = (VkDeviceSize)width * height * 4;
+  bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+  VkBuffer staging = VK_NULL_HANDLE;
+  VkDeviceMemory staging_memory = VK_NULL_HANDLE;
+  check(vkCreateBuffer(s.device, &bci, nullptr, &staging), "staging buffer");
+  VkMemoryRequirements sreq;
+  vkGetBufferMemoryRequirements(s.device, staging, &sreq);
+  VkMemoryAllocateInfo smai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  smai.allocationSize = sreq.size;
+  smai.memoryTypeIndex = find_memory_type(
+      s, sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  check(vkAllocateMemory(s.device, &smai, nullptr, &staging_memory), "staging mem");
+  check(vkBindBufferMemory(s.device, staging, staging_memory, 0), "staging bind");
+  void *mapped = nullptr;
+  check(vkMapMemory(s.device, staging_memory, 0, VK_WHOLE_SIZE, 0, &mapped),
+        "staging map");
+  std::memcpy(mapped, pixels, (size_t)width * height * 4);
+  vkUnmapMemory(s.device, staging_memory);
+
+  VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  ici.imageType = VK_IMAGE_TYPE_2D;
+  ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+  ici.extent = {width, height, 1};
+  ici.mipLevels = 1;
+  ici.arrayLayers = 1;
+  ici.samples = VK_SAMPLE_COUNT_1_BIT;
+  ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+  ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  check(vkCreateImage(s.device, &ici, nullptr, &out.image), "texture image");
+  VkMemoryRequirements ireq;
+  vkGetImageMemoryRequirements(s.device, out.image, &ireq);
+  VkMemoryAllocateInfo imai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  imai.allocationSize = ireq.size;
+  imai.memoryTypeIndex =
+      find_memory_type(s, ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  check(vkAllocateMemory(s.device, &imai, nullptr, &out.memory), "texture memory");
+  check(vkBindImageMemory(s.device, out.image, out.memory, 0), "texture bind");
+
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  cai.commandPool = s.pool;
+  cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cai.commandBufferCount = 1;
+  check(vkAllocateCommandBuffers(s.device, &cai, &cmd), "upload cmd");
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(vkBeginCommandBuffer(cmd, &bi), "upload begin");
+  image_barrier(cmd, out.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
+  VkBufferImageCopy region{};
+  region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.imageExtent = {width, height, 1};
+  vkCmdCopyBufferToImage(cmd, staging, out.image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  image_barrier(cmd, out.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+  check(vkEndCommandBuffer(cmd), "upload end");
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd;
+  check(vkQueueSubmit(s.queue, 1, &si, VK_NULL_HANDLE), "upload submit");
+  check(vkQueueWaitIdle(s.queue), "upload wait");
+  vkFreeCommandBuffers(s.device, s.pool, 1, &cmd);
+  vkDestroyBuffer(s.device, staging, nullptr);
+  vkFreeMemory(s.device, staging_memory, nullptr);
+
+  VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+  vci.image = out.image;
+  vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+  vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  check(vkCreateImageView(s.device, &vci, nullptr, &out.view), "texture view");
+
+  VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+  sci.magFilter = VK_FILTER_LINEAR;
+  sci.minFilter = VK_FILTER_LINEAR;
+  sci.addressModeU = wrap_mode(wrap_s);
+  sci.addressModeV = wrap_mode(wrap_t);
+  sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  check(vkCreateSampler(s.device, &sci, nullptr, &out.sampler), "sampler");
+
+  VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  dai.descriptorPool = s.desc_pool;
+  dai.descriptorSetCount = 1;
+  dai.pSetLayouts = &s.set_layout;
+  check(vkAllocateDescriptorSets(s.device, &dai, &out.set), "texture set");
+
+  VkDescriptorBufferInfo dbi{s.ubo, 0, 64};
+  VkDescriptorImageInfo dii{out.sampler, out.view,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkWriteDescriptorSet wds[2]{};
+  for (int i = 0; i < 2; ++i) {
+    wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wds[i].dstSet = out.set;
+    wds[i].descriptorCount = 1;
+  }
+  wds[0].dstBinding = 0;
+  wds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  wds[0].pBufferInfo = &dbi;
+  wds[1].dstBinding = 1;
+  wds[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  wds[1].pImageInfo = &dii;
+  vkUpdateDescriptorSets(s.device, 2, wds, 0, nullptr);
+
+  out.width = width;
+  out.height = height;
+  return true;
+}
+
+VkDescriptorSet ensure_texture(VulkanState &s, const GXCommand &c) {
+  const auto &stage = g_state.texStages[0];
+  bool textured = !c.vertices.empty() && c.vertices[0].has_tex[0] &&
+                  stage.base_addr && stage.width && stage.height;
+  if (!textured || !runtime::g_ctx_ptr) return s.white_set;
+
+  const uint64_t key = (uint64_t)stage.base_addr ^ ((uint64_t)stage.format << 40) ^
+                       ((uint64_t)stage.width << 48) ^ ((uint64_t)stage.height << 56);
+  auto it = s.textures.find(key);
+  if (it != s.textures.end()) return it->second.set;
+
+  Image img = hle::decode_texture_image(*runtime::g_ctx_ptr, stage);
+  TextureEntry entry;
+  if (!img.data || !upload_texture(s, entry, img.data, (uint32_t)img.width,
+                                   (uint32_t)img.height, stage.wrap_s,
+                                   stage.wrap_t)) {
+    UnloadImage(img);
+    return s.white_set;
+  }
+  UnloadImage(img);
+  entry.format = stage.format;
+  auto ins = s.textures.emplace(key, entry);
+  return ins.first->second.set;
 }
 
 void append_draw(VulkanState &s, const GXCommand &c,
@@ -711,7 +905,7 @@ void append_draw(VulkanState &s, const GXCommand &c,
     return;
   }
   const uint32_t count = s.vb_used - first;
-  if (count) s.draws.push_back({first, count, st});
+  if (count) s.draws.push_back({first, count, st, ensure_texture(s, c)});
 }
 
 bool init_once(VulkanState &s) {
@@ -740,6 +934,11 @@ bool init_once(VulkanState &s) {
 
   if (!create_efb(s)) return false;
   if (!create_pipeline(s)) return false;
+  {
+    const uint8_t white[4] = {255, 255, 255, 255};
+    if (!upload_texture(s, s.white_texture, white, 1, 1, 0, 0)) return false;
+    s.white_set = s.white_texture.set;
+  }
   if (!create_swapchain(s)) return false;
 
   VkPhysicalDeviceProperties p;
@@ -787,11 +986,11 @@ void record_present(VulkanState &s, uint32_t image_index) {
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &s.vb, &offset);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            s.pipeline_layout, 0, 1, &s.desc_set, 0, nullptr);
     for (const auto &d : s.draws) {
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                         get_pipeline(s, d.state));
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              s.pipeline_layout, 0, 1, &d.tex_set, 0, nullptr);
       vkCmdDraw(cmd, d.count, 1, d.first, 0);
     }
   }
@@ -856,14 +1055,15 @@ VkPipeline get_pipeline(VulkanState &s, const VulkanState::DrawState &st) {
 
   VkVertexInputBindingDescription vbd{0, sizeof(VkVertex),
                                       VK_VERTEX_INPUT_RATE_VERTEX};
-  VkVertexInputAttributeDescription vad[2]{};
+  VkVertexInputAttributeDescription vad[3]{};
   vad[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VkVertex, pos)};
   vad[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VkVertex, col)};
+  vad[2] = {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(VkVertex, uv)};
   VkPipelineVertexInputStateCreateInfo vin{
       VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
   vin.vertexBindingDescriptionCount = 1;
   vin.pVertexBindingDescriptions = &vbd;
-  vin.vertexAttributeDescriptionCount = 2;
+  vin.vertexAttributeDescriptionCount = 3;
   vin.pVertexAttributeDescriptions = vad;
 
   VkPipelineInputAssemblyStateCreateInfo ia{
