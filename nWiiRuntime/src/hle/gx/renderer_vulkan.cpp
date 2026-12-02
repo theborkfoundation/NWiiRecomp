@@ -961,6 +961,17 @@ void append_draw(VulkanState &s, const GXCommand &c,
     }
     break;
   default:
+    // Primitive types this expansion does not cover are reported once by kind
+    // rather than dropped silently; an unexpanded draw is a missing picture,
+    // and a silent one reads as a rendering bug elsewhere.
+    {
+      static bool seen[256] = {false};
+      if (!seen[c.prim_type]) {
+        seen[c.prim_type] = true;
+        std::printf("[VK] primitive 0x%02x not expanded (%zu verts); draw skipped\n",
+                    (unsigned)c.prim_type, n);
+      }
+    }
     return;
   }
   const uint32_t count = s.vb_used - first;
