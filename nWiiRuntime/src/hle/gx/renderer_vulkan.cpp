@@ -620,8 +620,7 @@ void append_vertex(VulkanState &s, const VertexData &v) {
   dst->pos[0] = v.pos[0];
   dst->pos[1] = v.pos[1];
   dst->pos[2] = v.pos[2];
-  static const bool solid = std::getenv("NWII_VK_SOLID") != nullptr;
-  if (v.has_color && !solid) {
+  if (v.has_color) {
     dst->col[0] = v.color[0];
     dst->col[1] = v.color[1];
     dst->col[2] = v.color[2];
@@ -784,28 +783,6 @@ void record_present(VulkanState &s, uint32_t image_index) {
   VkClearValue clear{};
   clear.color = {{cc[0] / 255.f, cc[1] / 255.f, cc[2] / 255.f, cc[3] / 255.f}};
 
-  if (s.draws.empty() && std::getenv("NWII_VK_DEBUG_TRIANGLE")) {
-    // Fixed clip-space triangle: proves the pipeline path without depending on
-    // any GX decode.
-    const float verts[3][7] = {
-        {-0.6f, -0.5f, 0.0f, 1.0f, 0.2f, 0.2f, 1.0f},
-        {0.6f, -0.5f, 0.0f, 0.2f, 1.0f, 0.2f, 1.0f},
-        {0.0f, 0.6f, 0.0f, 1.0f, 1.0f, 0.2f, 1.0f},
-    };
-    VkVertex *dst = static_cast<VkVertex *>(s.vb_ptr);
-    for (int i = 0; i < 3; ++i) {
-      dst[i].pos[0] = verts[i][0];
-      dst[i].pos[1] = verts[i][1];
-      dst[i].pos[2] = verts[i][2];
-      dst[i].col[0] = verts[i][3];
-      dst[i].col[1] = verts[i][4];
-      dst[i].col[2] = verts[i][5];
-      dst[i].col[3] = verts[i][6];
-    }
-    s.vb_used = 3;
-    s.draws.push_back({0, 3});
-  }
-
   VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   rbi.renderPass = s.efb_pass;
   rbi.framebuffer = s.efb_framebuffer;
@@ -888,9 +865,6 @@ public:
     s.commands_seen += commands.size();
     s.vb_used = 0;
     s.draws.clear();
-    // The debug triangle replaces the frame's draws so the pipeline path is
-    // tested in isolation from GX decoding.
-    if (std::getenv("NWII_VK_DEBUG_TRIANGLE")) return;
     for (const auto &c : commands)
       if (c.type == GXCommandType::DrawPrimitive) append_draw(s, c);
     if (std::getenv("NWII_VK_DRAWS")) report_draws(commands);
