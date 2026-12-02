@@ -1,6 +1,7 @@
 #include "runtime/gx/renderer.h"
 #include "runtime/config.h"
 #include "runtime/gx_state.h"
+#include "runtime/gx/fifo_parser.h"
 #include "runtime/gx/vulkan_shaders.h"
 
 #include <SDL2/SDL.h>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <unordered_map>
 #include <vector>
 
 void GX_GetClearColor(unsigned char rgba[4]);
@@ -45,6 +47,10 @@ struct VulkanState {
   VkImage efb_image = VK_NULL_HANDLE;
   VkDeviceMemory efb_memory = VK_NULL_HANDLE;
   VkImageView efb_view = VK_NULL_HANDLE;
+  VkImage efb_depth = VK_NULL_HANDLE;
+  VkDeviceMemory efb_depth_memory = VK_NULL_HANDLE;
+  VkImageView efb_depth_view = VK_NULL_HANDLE;
+  VkFormat depth_format = VK_FORMAT_UNDEFINED;
   VkRenderPass efb_pass = VK_NULL_HANDLE;
   VkFramebuffer efb_framebuffer = VK_NULL_HANDLE;
 
@@ -71,8 +77,33 @@ struct VulkanState {
   VkDeviceMemory ubo_memory = VK_NULL_HANDLE;
   float *ubo_ptr = nullptr;
 
-  struct DrawRange { uint32_t first, count; };
+  // Draw state is taken from the GX registers at the point each draw appears,
+  // the same ordering the GL renderer applies.
+  struct DrawState {
+    bool blend = false;
+    bool subtract = false;
+    uint8_t src_factor = 0;
+    uint8_t dst_factor = 0;
+    bool depth_test = false;
+    bool depth_write = true;
+    uint8_t depth_func = 7;
+    uint8_t cull = 0;
+    uint64_t key() const {
+      uint64_t k = blend | (subtract << 1) | (depth_test << 2) |
+                   (depth_write << 3) | ((uint64_t)(src_factor & 7) << 4) |
+                   ((uint64_t)(dst_factor & 7) << 7) |
+                   ((uint64_t)(depth_func & 7) << 10) |
+                   ((uint64_t)(cull & 3) << 13);
+      return k;
+    }
+  };
+  struct DrawRange { uint32_t first, count; DrawState state; };
   std::vector<DrawRange> draws;
+  std::unordered_map<uint64_t, VkPipeline> pipelines;
+
+  VkShaderModule vert_module = VK_NULL_HANDLE;
+  VkShaderModule frag_module = VK_NULL_HANDLE;
+  VkPhysicalDeviceProperties props{};
 
   uint64_t frames = 0;
   uint64_t commands_seen = 0;
@@ -238,6 +269,8 @@ VkFormat pick_efb_format(VulkanState &s) {
   return VK_FORMAT_UNDEFINED;
 }
 
+VkFormat pick_depth_format(VulkanState &s);
+
 bool create_efb(VulkanState &s) {
   s.format = pick_efb_format(s);
   if (s.format == VK_FORMAT_UNDEFINED) {
@@ -290,17 +323,65 @@ bool create_efb(VulkanState &s) {
   sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
   sub.colorAttachmentCount = 1;
   sub.pColorAttachments = &ref;
+  s.depth_format = pick_depth_format(s);
+  if (s.depth_format == VK_FORMAT_UNDEFINED) {
+    std::cerr << "[VK] no depth format available for the EFB" << std::endl;
+    return false;
+  }
+  VkImageCreateInfo dci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  dci.imageType = VK_IMAGE_TYPE_2D;
+  dci.format = s.depth_format;
+  dci.extent = {kEfbWidth, kEfbHeight, 1};
+  dci.mipLevels = 1;
+  dci.arrayLayers = 1;
+  dci.samples = VK_SAMPLE_COUNT_1_BIT;
+  dci.tiling = VK_IMAGE_TILING_OPTIMAL;
+  dci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+  dci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  dci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  check(vkCreateImage(s.device, &dci, nullptr, &s.efb_depth), "EFB depth");
+  VkMemoryRequirements dreq;
+  vkGetImageMemoryRequirements(s.device, s.efb_depth, &dreq);
+  VkMemoryAllocateInfo dmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  dmai.allocationSize = dreq.size;
+  dmai.memoryTypeIndex =
+      find_memory_type(s, dreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  check(vkAllocateMemory(s.device, &dmai, nullptr, &s.efb_depth_memory),
+        "EFB depth memory");
+  check(vkBindImageMemory(s.device, s.efb_depth, s.efb_depth_memory, 0),
+        "EFB depth bind");
+  VkImageViewCreateInfo dvci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+  dvci.image = s.efb_depth;
+  dvci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  dvci.format = s.depth_format;
+  dvci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+  check(vkCreateImageView(s.device, &dvci, nullptr, &s.efb_depth_view),
+        "EFB depth view");
+
+  VkAttachmentDescription atts[2]{att, {}};
+  atts[1].format = s.depth_format;
+  atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+  atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+  atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  atts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+  sub.pDepthStencilAttachment = &depth_ref;
+
   VkRenderPassCreateInfo rci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-  rci.attachmentCount = 1;
-  rci.pAttachments = &att;
+  rci.attachmentCount = 2;
+  rci.pAttachments = atts;
   rci.subpassCount = 1;
   rci.pSubpasses = &sub;
   check(vkCreateRenderPass(s.device, &rci, nullptr, &s.efb_pass), "EFB pass");
 
   VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
   fci.renderPass = s.efb_pass;
-  fci.attachmentCount = 1;
-  fci.pAttachments = &s.efb_view;
+  VkImageView fb_views[2] = {s.efb_view, s.efb_depth_view};
+  fci.attachmentCount = 2;
+  fci.pAttachments = fb_views;
   fci.width = kEfbWidth;
   fci.height = kEfbHeight;
   fci.layers = 1;
@@ -449,6 +530,19 @@ void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect
                        &b);
 }
 
+VkFormat pick_depth_format(VulkanState &s) {
+  for (VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT,
+                     VK_FORMAT_D16_UNORM}) {
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(s.phys, f, &fp);
+    if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
+      return f;
+  }
+  return VK_FORMAT_UNDEFINED;
+}
+
+VkPipeline get_pipeline(VulkanState &s, const VulkanState::DrawState &st);
+
 bool create_pipeline(VulkanState &s) {
   VkShaderModuleCreateInfo vci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
   vci.codeSize = sizeof(vk_shaders::kTriangleVert);
@@ -535,80 +629,9 @@ bool create_pipeline(VulkanState &s) {
   wds.pBufferInfo = &dbi;
   vkUpdateDescriptorSets(s.device, 1, &wds, 0, nullptr);
 
-  VkPipelineShaderStageCreateInfo stages[2]{};
-  stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-  stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-  stages[0].module = vert;
-  stages[0].pName = "main";
-  stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-  stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-  stages[1].module = frag;
-  stages[1].pName = "main";
+  s.vert_module = vert;
+  s.frag_module = frag;
 
-  VkVertexInputBindingDescription vbd{0, sizeof(VkVertex),
-                                      VK_VERTEX_INPUT_RATE_VERTEX};
-  VkVertexInputAttributeDescription vad[2]{};
-  vad[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VkVertex, pos)};
-  vad[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VkVertex, col)};
-  VkPipelineVertexInputStateCreateInfo vin{
-      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-  vin.vertexBindingDescriptionCount = 1;
-  vin.pVertexBindingDescriptions = &vbd;
-  vin.vertexAttributeDescriptionCount = 2;
-  vin.pVertexAttributeDescriptions = vad;
-
-  VkPipelineInputAssemblyStateCreateInfo ia{
-      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-  ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-
-  VkPipelineViewportStateCreateInfo vp{
-      VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-  vp.viewportCount = 1;
-  vp.scissorCount = 1;
-
-  VkPipelineRasterizationStateCreateInfo rs{
-      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-  rs.polygonMode = VK_POLYGON_MODE_FILL;
-  rs.cullMode = VK_CULL_MODE_NONE;
-  rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-  rs.lineWidth = 1.0f;
-
-  VkPipelineMultisampleStateCreateInfo ms{
-      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-  ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-  VkPipelineColorBlendAttachmentState cba{};
-  cba.colorWriteMask = 0xF;
-  VkPipelineColorBlendStateCreateInfo cb{
-      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-  cb.attachmentCount = 1;
-  cb.pAttachments = &cba;
-
-  VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-  VkPipelineDynamicStateCreateInfo ds{
-      VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-  ds.dynamicStateCount = 2;
-  ds.pDynamicStates = dyn;
-
-  VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-  gp.stageCount = 2;
-  gp.pStages = stages;
-  gp.pVertexInputState = &vin;
-  gp.pInputAssemblyState = &ia;
-  gp.pViewportState = &vp;
-  gp.pRasterizationState = &rs;
-  gp.pMultisampleState = &ms;
-  gp.pColorBlendState = &cb;
-  gp.pDynamicState = &ds;
-  gp.layout = s.pipeline_layout;
-  gp.renderPass = s.efb_pass;
-  gp.subpass = 0;
-  check(vkCreateGraphicsPipelines(s.device, VK_NULL_HANDLE, 1, &gp, nullptr,
-                                  &s.pipeline),
-        "graphics pipeline");
-
-  vkDestroyShaderModule(s.device, vert, nullptr);
-  vkDestroyShaderModule(s.device, frag, nullptr);
   return true;
 }
 
@@ -631,7 +654,31 @@ void append_vertex(VulkanState &s, const VertexData &v) {
 }
 
 // Same primitive expansion as the GL renderer's EmitPrimitive.
-void append_draw(VulkanState &s, const GXCommand &c) {
+VulkanState::DrawState snapshot_state() {
+  VulkanState::DrawState st;
+  const uint32_t cm = nwii::runtime::gx::g_state.bp[0x41];
+  st.blend = (cm & 1) != 0;
+  st.subtract = ((cm >> 11) & 1) != 0;
+  st.dst_factor = (uint8_t)((cm >> 5) & 7);
+  st.src_factor = (uint8_t)((cm >> 8) & 7);
+  const bool perspective = nwii::runtime::gx::g_state.projSet &&
+                           nwii::runtime::gx::g_state.projType == 0;
+  // Orthographic draws bypass depth, as in the GL renderer: the ortho depth
+  // mapping is not faithful enough and stale depth displaces UI quads.
+  if (perspective) {
+    st.depth_test = nwii::runtime::gx::g_state.zMode.enable != 0;
+    st.depth_write = nwii::runtime::gx::g_state.zMode.update != 0;
+    st.depth_func = nwii::runtime::gx::g_state.zMode.func;
+  } else {
+    st.depth_test = false;
+    st.depth_write = true;
+  }
+  st.cull = nwii::runtime::gx::g_state.cullMode;
+  return st;
+}
+
+void append_draw(VulkanState &s, const GXCommand &c,
+                 const VulkanState::DrawState &st) {
   const auto &v = c.vertices;
   const size_t n = v.size();
   if (n < 3) return;
@@ -664,7 +711,7 @@ void append_draw(VulkanState &s, const GXCommand &c) {
     return;
   }
   const uint32_t count = s.vb_used - first;
-  if (count) s.draws.push_back({first, count});
+  if (count) s.draws.push_back({first, count, st});
 }
 
 bool init_once(VulkanState &s) {
@@ -719,15 +766,16 @@ void record_present(VulkanState &s, uint32_t image_index) {
   // like the GL renderer does.
   unsigned char cc[4] = {0, 0, 0, 255};
   GX_GetClearColor(cc);
-  VkClearValue clear{};
-  clear.color = {{cc[0] / 255.f, cc[1] / 255.f, cc[2] / 255.f, cc[3] / 255.f}};
+  VkClearValue clears[2]{};
+  clears[0].color = {{cc[0] / 255.f, cc[1] / 255.f, cc[2] / 255.f, cc[3] / 255.f}};
+  clears[1].depthStencil = {1.0f, 0};
 
   VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   rbi.renderPass = s.efb_pass;
   rbi.framebuffer = s.efb_framebuffer;
   rbi.renderArea = {{0, 0}, {kEfbWidth, kEfbHeight}};
-  rbi.clearValueCount = 1;
-  rbi.pClearValues = &clear;
+  rbi.clearValueCount = 2;
+  rbi.pClearValues = clears;
   vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
   if (!s.draws.empty()) {
     float mvp[16];
@@ -737,13 +785,15 @@ void record_present(VulkanState &s, uint32_t image_index) {
     VkRect2D scissor{{0, 0}, {kEfbWidth, kEfbHeight}};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pipeline);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &s.vb, &offset);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             s.pipeline_layout, 0, 1, &s.desc_set, 0, nullptr);
-    for (const auto &d : s.draws)
+    for (const auto &d : s.draws) {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        get_pipeline(s, d.state));
       vkCmdDraw(cmd, d.count, 1, d.first, 0);
+    }
   }
   vkCmdEndRenderPass(cmd);
 
@@ -789,6 +839,130 @@ void record_present(VulkanState &s, uint32_t image_index) {
   check(vkEndCommandBuffer(cmd), "end cmdbuf");
 }
 
+VkPipeline get_pipeline(VulkanState &s, const VulkanState::DrawState &st) {
+  const uint64_t key = st.key();
+  auto it = s.pipelines.find(key);
+  if (it != s.pipelines.end()) return it->second;
+
+  VkPipelineShaderStageCreateInfo stages[2]{};
+  stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+  stages[0].module = s.vert_module;
+  stages[0].pName = "main";
+  stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+  stages[1].module = s.frag_module;
+  stages[1].pName = "main";
+
+  VkVertexInputBindingDescription vbd{0, sizeof(VkVertex),
+                                      VK_VERTEX_INPUT_RATE_VERTEX};
+  VkVertexInputAttributeDescription vad[2]{};
+  vad[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VkVertex, pos)};
+  vad[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VkVertex, col)};
+  VkPipelineVertexInputStateCreateInfo vin{
+      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  vin.vertexBindingDescriptionCount = 1;
+  vin.pVertexBindingDescriptions = &vbd;
+  vin.vertexAttributeDescriptionCount = 2;
+  vin.pVertexAttributeDescriptions = vad;
+
+  VkPipelineInputAssemblyStateCreateInfo ia{
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+  ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+  VkPipelineViewportStateCreateInfo vp{
+      VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+  vp.viewportCount = 1;
+  vp.scissorCount = 1;
+
+  VkPipelineRasterizationStateCreateInfo rs{
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+  rs.polygonMode = VK_POLYGON_MODE_FILL;
+  static const VkCullModeFlags cull_map[4] = {
+      VK_CULL_MODE_NONE, VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT,
+      VK_CULL_MODE_FRONT_AND_BACK};
+  rs.cullMode = cull_map[st.cull & 3];
+  // The shader negates Y, so console counter-clockwise arrives clockwise -
+  // the same convention the GL renderer settles on.
+  rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
+  rs.lineWidth = 1.0f;
+
+  VkPipelineMultisampleStateCreateInfo ms{
+      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+  ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+  VkPipelineDepthStencilStateCreateInfo dss{
+      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  dss.depthTestEnable = st.depth_test ? VK_TRUE : VK_FALSE;
+  dss.depthWriteEnable = st.depth_write ? VK_TRUE : VK_FALSE;
+  static const VkCompareOp cmp_map[8] = {
+      VK_COMPARE_OP_NEVER,  VK_COMPARE_OP_LESS,     VK_COMPARE_OP_EQUAL,
+      VK_COMPARE_OP_LESS_OR_EQUAL, VK_COMPARE_OP_GREATER,
+      VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_GREATER_OR_EQUAL,
+      VK_COMPARE_OP_ALWAYS};
+  // GX LESS/LEQUAL both mean "nearer wins"; the projection is tuned against
+  // LEQUAL, matching the GL renderer. NEVER/ALWAYS stay exact.
+  const uint8_t f = st.depth_func & 7;
+  dss.depthCompareOp = cmp_map[f == 0 ? 0 : f == 7 ? 7 : 3];
+  dss.minDepthBounds = 0.0f;
+  dss.maxDepthBounds = 1.0f;
+
+  VkPipelineColorBlendAttachmentState cba{};
+  cba.colorWriteMask = 0xF;
+  cba.blendEnable = st.blend ? VK_TRUE : VK_FALSE;
+  static const VkBlendFactor factor_map[8] = {
+      VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_DST_COLOR,
+      VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_SRC_ALPHA,
+      VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_ALPHA,
+      VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA};
+  if (st.subtract) {
+    // GX subtract blends as reverse-subtract with ONE/ONE, as the GL renderer
+    // does; the factor table does not apply.
+    cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+    cba.alphaBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+  } else {
+    cba.srcColorBlendFactor = factor_map[st.src_factor & 7];
+    cba.dstColorBlendFactor = factor_map[st.dst_factor & 7];
+    cba.colorBlendOp = VK_BLEND_OP_ADD;
+    cba.alphaBlendOp = VK_BLEND_OP_ADD;
+  }
+  cba.srcAlphaBlendFactor = cba.srcColorBlendFactor;
+  cba.dstAlphaBlendFactor = cba.dstColorBlendFactor;
+
+  VkPipelineColorBlendStateCreateInfo cb{
+      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+  cb.attachmentCount = 1;
+  cb.pAttachments = &cba;
+
+  VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo ds{
+      VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+  ds.dynamicStateCount = 2;
+  ds.pDynamicStates = dyn;
+
+  VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+  gp.stageCount = 2;
+  gp.pStages = stages;
+  gp.pVertexInputState = &vin;
+  gp.pInputAssemblyState = &ia;
+  gp.pViewportState = &vp;
+  gp.pRasterizationState = &rs;
+  gp.pMultisampleState = &ms;
+  gp.pDepthStencilState = &dss;
+  gp.pColorBlendState = &cb;
+  gp.pDynamicState = &ds;
+  gp.layout = s.pipeline_layout;
+  gp.renderPass = s.efb_pass;
+  gp.subpass = 0;
+  VkPipeline pipe = VK_NULL_HANDLE;
+  check(vkCreateGraphicsPipelines(s.device, VK_NULL_HANDLE, 1, &gp, nullptr, &pipe),
+        "graphics pipeline");
+  s.pipelines.emplace(key, pipe);
+  return pipe;
+}
+
 } // namespace
 
 class RendererVulkan final : public IRenderer {
@@ -804,8 +978,15 @@ public:
     s.commands_seen += commands.size();
     s.vb_used = 0;
     s.draws.clear();
-    for (const auto &c : commands)
-      if (c.type == GXCommandType::DrawPrimitive) append_draw(s, c);
+    for (const auto &c : commands) {
+      if (c.type == GXCommandType::BPRegister) {
+        // Same register semantics as the GL renderer; only the draws record
+        // which state was in force when they appeared.
+        ApplyBPRegister((uint8_t)c.reg, c.val);
+      } else if (c.type == GXCommandType::DrawPrimitive) {
+        append_draw(s, c, snapshot_state());
+      }
+    }
   }
 
   void Present() override {
