@@ -85,6 +85,13 @@ struct VulkanState {
   VkDescriptorSet white_set = VK_NULL_HANDLE;
   TextureEntry white_texture;
   std::unordered_map<uint64_t, TextureEntry> textures;
+  struct PendingUpload {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    VkImage image;
+    uint32_t width, height;
+  };
+  std::vector<PendingUpload> uploads;
   VkPipeline pipeline = VK_NULL_HANDLE;
 
   VkBuffer vb = VK_NULL_HANDLE;
@@ -768,40 +775,10 @@ bool upload_texture(VulkanState &s, TextureEntry &out, const void *pixels,
   check(vkAllocateMemory(s.device, &imai, nullptr, &out.memory), "texture memory");
   check(vkBindImageMemory(s.device, out.image, out.memory, 0), "texture bind");
 
-  VkCommandBuffer cmd = VK_NULL_HANDLE;
-  VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-  cai.commandPool = s.pool;
-  cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cai.commandBufferCount = 1;
-  check(vkAllocateCommandBuffers(s.device, &cai, &cmd), "upload cmd");
-  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  check(vkBeginCommandBuffer(cmd, &bi), "upload begin");
-  image_barrier(cmd, out.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT);
-  VkBufferImageCopy region{};
-  region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  region.imageExtent = {width, height, 1};
-  vkCmdCopyBufferToImage(cmd, staging, out.image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-  image_barrier(cmd, out.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-  check(vkEndCommandBuffer(cmd), "upload end");
-  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-  si.commandBufferCount = 1;
-  si.pCommandBuffers = &cmd;
-  check(vkQueueSubmit(s.queue, 1, &si, VK_NULL_HANDLE), "upload submit");
-  check(vkQueueWaitIdle(s.queue), "upload wait");
-  vkFreeCommandBuffers(s.device, s.pool, 1, &cmd);
-  vkDestroyBuffer(s.device, staging, nullptr);
-  vkFreeMemory(s.device, staging_memory, nullptr);
+  // The copy is recorded into the frame's command buffer, so a texture costs no
+  // queue wait of its own: the guest keeps running while the image is
+  // transitioned and filled ahead of the draw that samples it.
+  s.uploads.push_back({staging, staging_memory, out.image, width, height});
 
   VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   vci.image = out.image;
@@ -965,6 +942,26 @@ void record_present(VulkanState &s, uint32_t image_index) {
   // like the GL renderer does.
   unsigned char cc[4] = {0, 0, 0, 255};
   GX_GetClearColor(cc);
+  for (const auto &u : s.uploads) {
+    image_barrier(cmd, u.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                  VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {u.width, u.height, 1};
+    vkCmdCopyBufferToImage(cmd, u.buffer, u.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    image_barrier(cmd, u.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+  }
+
   VkClearValue clears[2]{};
   clears[0].color = {{cc[0] / 255.f, cc[1] / 255.f, cc[2] / 255.f, cc[3] / 255.f}};
   clears[1].depthStencil = {1.0f, 0};
@@ -1221,6 +1218,11 @@ public:
     if (vkQueueSubmit(s.queue, 1, &si, s.fence) != VK_SUCCESS) return;
     vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, 1000000000ull);
     vkResetFences(s.device, 1, &s.fence);
+    for (const auto &u : s.uploads) {
+      vkDestroyBuffer(s.device, u.buffer, nullptr);
+      vkFreeMemory(s.device, u.memory, nullptr);
+    }
+    s.uploads.clear();
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
