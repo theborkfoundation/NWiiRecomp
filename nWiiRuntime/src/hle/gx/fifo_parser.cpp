@@ -1190,10 +1190,9 @@ static size_t CommandSizeAt(const std::vector<uint8_t>& f, size_t off) {
         return (off + 5 <= n) ? 5 : 0;
     case 0x40:
         return (off + 9 <= n) ? 9 : 0;
-    case 0x47:
-        return (off + 4 <= n) ? 4 : 0;
     case 0x48:
-        return (off + 3 <= n) ? 3 : 0;
+        // GX_CMD_INVL_VC (invalidate vertex cache): 1-byte opcode, no payload.
+        return 1;
     case 0x78: {
         // Seam read-modify-write marker: kind, reg, mask, value.
         if (off + 11 > n) return 0;
@@ -1207,7 +1206,7 @@ static size_t CommandSizeAt(const std::vector<uint8_t>& f, size_t off) {
     default:
         break;
     }
-    if (cmd >= 0x80 && cmd <= 0xB7) {
+    if (cmd >= 0x80 && cmd <= 0xBF) {
         if (off + 3 > n) return 0;
         uint16_t count = (uint16_t)((f[off + 1] << 8) | f[off + 2]);
         size_t need = 3 + (size_t)count * VertexSize(g_state.vat[cmd & 0x07]);
@@ -1319,7 +1318,7 @@ static size_t RepairVertexSize(const std::vector<uint8_t>& f, size_t offset,
 // engine pads its batch with NOPs first, so zeros have to be skipped before the
 // check. Float payload cannot fake two consecutive BP/XF writes.
 static bool StateBurstAt(const std::vector<uint8_t> &f, size_t q) {
-    while (q < f.size() && (f[q] == 0x00 || f[q] == 0x44)) ++q;
+    while (q < f.size() && (f[q] == 0x00 || f[q] == 0x44 || f[q] == 0x48)) ++q;
     if (q + 1 >= f.size() || !IsStateOpcode(f[q])) return false;
     size_t s1 = CommandSizeAt(f, q);
     if (!s1 || q + s1 >= f.size() || !IsStateOpcode(f[q + s1])) return false;
@@ -1327,17 +1326,14 @@ static bool StateBurstAt(const std::vector<uint8_t> &f, size_t q) {
 }
 
 // How far does the stream keep parsing from `q`? Vertex-index payloads contain
-// plenty of small bytes that can look like a state opcode (index 0x08, 0x10),
-// so a single boundary check is not enough to pick a stride. A correct boundary
-// is followed by a long run of well-formed commands; a wrong one derails almost
-// immediately.
+// plenty of small bytes that can look like a state opcode (index 0x08, 0x10) or
+// zero padding, so only real validated commands count toward the score.
 static int ScoreContinuation(const std::vector<uint8_t> &f, size_t q,
                              int max_cmds = 64) {
     int n = 0;
     for (int i = 0; i < max_cmds && q < f.size(); ++i) {
         uint8_t b = f[q];
-        if (b >= 0x80 && b <= 0xBF) { n += 4; break; } // next draw: a good sign
-        if (b == 0x00 || b == 0x44) { ++q; ++n; continue; } // NOPs are 1 byte
+        if (b == 0x00 || b == 0x44 || b == 0x48) { ++q; continue; }
         size_t s = CommandSizeAt(f, q);
         if (!s) break;
         q += s;
@@ -1522,19 +1518,19 @@ static void ParseStream(const std::vector<uint8_t>& fifo, size_t& offset, std::v
     (void)s_dummy;
 
     // Diagnostic ring: the last commands with their consumed byte counts, so a
-    // desync can be attributed to the command that over/under-ran.
+    // desync can be attributed to the command that over/under-ran. Keep per-call
+    // so recursive display-list parsing and buffer compaction cannot leave stale
+    // offsets across frames.
     struct TraceEnt { size_t off; uint8_t cmd; size_t len; };
-    static TraceEnt trace_ring[12] = {};
-    static int trace_ring_n = 0;
-    static size_t trace_prev_off = (size_t)-1;
-    static uint8_t trace_prev_cmd = 0;
-    static int trace_prev_depth = 0;
+    TraceEnt trace_ring[12] = {};
+    int trace_ring_n = 0;
+    size_t trace_prev_off = (size_t)-1;
+    uint8_t trace_prev_cmd = 0;
 
     while (offset < fifo_size) {
         uint8_t cmd = fifo[offset];
 
-        if (trace_prev_off != (size_t)-1 && depth == trace_prev_depth &&
-            offset > trace_prev_off) {
+        if (trace_prev_off != (size_t)-1 && offset > trace_prev_off) {
             trace_ring[trace_ring_n % 12] = {trace_prev_off, trace_prev_cmd,
                                              offset - trace_prev_off};
             ++trace_ring_n;
@@ -1543,10 +1539,8 @@ static void ParseStream(const std::vector<uint8_t>& fifo, size_t& offset, std::v
             // followed by another command. Only checked with real lookahead, so
             // a buffer that is merely truncated mid-frame is not reported.
             //
-            // NOPs are exempt: they carry no payload, so they cannot have been
-            // mis-sized. Reporting "NOP followed by non-command" double-counts
-            // the real defect (and fires for every NOP the engine writes in front
-            // of a headerless vertex block, which is legitimate padding).
+            // NOPs / 1-byte INVL_VC are exempt: they carry no payload, so they
+            // cannot have been mis-sized.
             const size_t span = offset - trace_prev_off;
             const bool prev_nop = (trace_prev_cmd == 0x00 ||
                                    trace_prev_cmd == 0x44 ||
@@ -1555,40 +1549,51 @@ static void ParseStream(const std::vector<uint8_t>& fifo, size_t& offset, std::v
                 const uint8_t nb = fifo[offset];
                 const bool nopish = (nb == 0x00 || nb == 0x44 || nb == 0x48);
 
-                // CommandSizeAt returns 0 for two very different things: a byte
-                // that cannot start a command at all, and a well-formed command
-                // whose payload has not fully arrived. Only the first is a
-                // defect, and this check is about the second.
-                //
-                // A draw (0x80..0xB7) is sized 3 + count*stride against the
-                // current VAT. A 24-byte vertex and three vertices is 75 bytes,
-                // past the 64-byte lookahead above, so a perfectly good stream
-                // reported "next byte 0x80 is not a command" whenever a draw
-                // outran the bytes buffered so far. Ask the header whether the
-                // payload simply extends beyond the buffer, and let the wait
-                // path below handle it.
-                bool looks_like_draw = nb >= 0x80 && nb <= 0xB7;
-                if (looks_like_draw && offset + 3 <= fifo_size) {
-                    const size_t count =
-                        (size_t)((fifo[offset + 1] << 8) | fifo[offset + 2]);
-                    const size_t available = fifo_size - offset - 3;
-                    // Three bytes per vertex is the smallest real stride, so a
-                    // count that cannot fit even at that size is not a draw.
-                    if (count * 3 > available) looks_like_draw = false;
+                // In the live main FIFO (`depth == 0`), a draw (`0x80..0xBF`
+                // with `count > 0`) or large XF load (`0x10`) may legitimately
+                // still be streaming past `fifo_size` and will wait below.
+                bool streaming_incomplete = false;
+                if (depth == 0) {
+                    if (nb >= 0x80 && nb <= 0xBF) {
+                        const uint16_t cnt =
+                            (uint16_t)((fifo[offset + 1] << 8) | fifo[offset + 2]);
+                        streaming_incomplete = (cnt > 0);
+                    } else if (nb == 0x10) {
+                        const uint16_t len =
+                            (uint16_t)((fifo[offset + 1] << 8) | fifo[offset + 2]);
+                        const size_t total = 5 + ((size_t)len + 1) * 4;
+                        streaming_incomplete = (len < 256 && offset + total > fifo_size);
+                    }
                 }
-                if (!nopish && !looks_like_draw && CommandSizeAt(fifo, offset) == 0) {
+                if (!nopish && !streaming_incomplete &&
+                    CommandSizeAt(fifo, offset) == 0) {
                     char d[160];
                     std::snprintf(d, sizeof(d),
                                   "cmd 0x%02X at 0x%zX sized %zu -> next byte 0x%02X "
                                   "is not a command",
                                   trace_prev_cmd, trace_prev_off, span, nb);
                     diag::fail(kSlotBadCont, d);
+                    std::fprintf(stderr,
+                                 "[FATAL] fifo.bad_continuation (depth=%d): %s\n",
+                                 depth, d);
+                    int n = trace_ring_n < 12 ? trace_ring_n : 12;
+                    std::fprintf(stderr, "  recent commands:");
+                    for (int k = 0; k < n; ++k) {
+                        const TraceEnt &e = trace_ring[(trace_ring_n - n + k) % 12];
+                        std::fprintf(stderr, " [0x%zX op=%02X len=%zu]", e.off, e.cmd, e.len);
+                    }
+                    std::fprintf(stderr, "\n  bytes around 0x%zX:", offset);
+                    size_t start = trace_prev_off > 16 ? trace_prev_off - 16 : 0;
+                    for (size_t i = start; i < fifo_size && i < offset + 32; ++i)
+                        std::fprintf(stderr, " %02X", fifo[i]);
+                    std::fprintf(stderr, "\n");
+                    std::fflush(nullptr);
+                    std::abort();
                 }
             }
         }
         trace_prev_off = offset;
         trace_prev_cmd = cmd;
-        trace_prev_depth = depth;
 
         if (s_trace.size() < 4000) {
             TraceLine entry = {offset,
@@ -1677,23 +1682,9 @@ static void ParseStream(const std::vector<uint8_t>& fifo, size_t& offset, std::v
             }
             commands.push_back(std::move(c));
             offset += 11;
-        } else if (cmd == 0x47) {
-            // 4-byte draw sync: 0x47 + 24-bit token. The engine writes
-            // 0x4700CAFE for syncGPU(); the GP echoes the low 16 bits back
-            // into __GXData->drawSync and raises the token interrupt.
-            if (offset + 4 > fifo_size) break;
-            uint16_t token = (uint16_t)((fifo[offset + 2] << 8) | fifo[offset + 3]);
-            nwii::runtime::hw::pe_signal_token(token, true);
-            offset += 4;
         } else if (cmd == 0x48) {
-            // Draw-sync: opcode + u16 token. The GP copies the token back into
-            // __GXData->drawSync and raises the token interrupt; GXReadDrawSync
-            // polls that field. Ignoring the payload made GXSetDrawSync(0xCAFE)
-            // (GFXAdapter_WII::syncGPU) spin forever after world load.
-            if (offset + 3 > fifo_size) break;
-            uint16_t token = (uint16_t)((fifo[offset + 1] << 8) | fifo[offset + 2]);
-            nwii::runtime::hw::pe_signal_token(token, true);
-            offset += 3;
+            // GX_CMD_INVL_VC: 1-byte vertex-cache invalidation opcode.
+            offset += 1;
         } else if (cmd == 0x20 || cmd == 0x28 || cmd == 0x30 || cmd == 0x38) {
             if (depth > 0) g_prof_dl_loadindx++;
             if (offset + 5 > fifo_size) break;
@@ -1914,14 +1905,19 @@ static void ParseStream(const std::vector<uint8_t>& fifo, size_t& offset, std::v
                     }
                 }
             }
+            static size_t s_stall_off = (size_t)-1;
+            static int s_stall_ticks = 0;
             if (offset + need > fifo_size) {
-                // The declared format does not fit in what has arrived. Before
-                // waiting for more data (which never comes when the format is
-                // stale), see whether a shorter stride lands exactly on the next
-                // burst of state writes. This is what turns the menu phase's
-                // 528-vertex `0x90` draws from "needs 8451 bytes, have 4132" into
-                // a parsed draw.
-                if (depth == 0 && vtx_count >= 1 && vtx_count <= 4096) {
+                // Incomplete payload. Wait for more bytes to arrive first before
+                // concluding the declared VCD stride disagrees with the stream;
+                // only repair after the exact same offset stalls across ticks.
+                // Only the main stream is retried across ticks. A display list is
+                // a self-contained buffer: if its tail is truncated there is
+                // nothing to wait for, and letting it drive the shared counter
+                // would resync the main stream spuriously.
+                if (depth > 0) break;
+                if (s_stall_off == offset && s_stall_ticks >= 1 &&
+                    vtx_count >= 1 && vtx_count <= 4096) {
                     size_t fixed = RepairStrideToFit(fifo, offset, vtx_count, vsize);
                     if (fixed != vsize) {
                         diag::bump(kSlotVsizeFix);
@@ -1935,22 +1931,10 @@ static void ParseStream(const std::vector<uint8_t>& fifo, size_t& offset, std::v
                         need = 3 + (size_t)vtx_count * vsize;
                     }
                 }
-            }
-            if (offset + need > fifo_size) {
-                // Incomplete payload. Normally the GP simply has not written the
-                // rest yet, so wait for the next tick. But if this same position
-                // keeps failing while the buffer keeps growing, the opcode was
-                // misread (we lost framing upstream) and waiting will never
-                // help -- a bogus 16-bit count can demand hundreds of KB and
-                // jam the whole FIFO, freezing every command behind it. In that
-                // case step past the byte and rescan for the next command.
-                static size_t s_stall_off = (size_t)-1;
-                static int s_stall_ticks = 0;
-                // Only the main stream is retried across ticks. A display list is
-                // a self-contained buffer: if its tail is truncated there is
-                // nothing to wait for, and letting it drive the shared counter
-                // would resync the main stream spuriously.
-                if (depth > 0) break;
+                if (offset + need <= fifo_size) {
+                    s_stall_off = (size_t)-1;
+                    s_stall_ticks = 0;
+                } else {
                 if (s_stall_off != offset) {
                     s_stall_off = offset;
                     s_stall_ticks = 0;
@@ -2227,6 +2211,10 @@ static void ParseStream(const std::vector<uint8_t>& fifo, size_t& offset, std::v
                     continue;
                 }
                 break; // incomplete: wait for more
+                }
+            } else if (depth == 0) {
+                s_stall_off = (size_t)-1;
+                s_stall_ticks = 0;
             }
 
             auto sn0 = std::chrono::steady_clock::now();
@@ -2474,7 +2462,6 @@ static void ParseStream(const std::vector<uint8_t>& fifo, size_t& offset, std::v
                 // itself as a framing error. Resynchronise it instead.
                 trace_prev_off = offset;
                 trace_prev_cmd = 0x00;
-                trace_prev_depth = depth;
                 continue;
             }
             offset++;
