@@ -20,8 +20,7 @@ sdk_sigdb = "/Users/bachnx/Projects/wii-lie/third_party/dolphin-sigdb/totaldb.ds
 [hle_hooks]
 "800A5B60" = "hle_kpad_read_ex"
 
-# SOJE41's video-only Bink entry. The native decoder handles the frame when it
-# can and declines anything it does not recognise, so the PowerPC body stays as
-# the fallback and this survives a regeneration.
+# SOJE41's video-only Bink entry is replaced by a one-second test card.
+# Unrecognised calls still run the guest body.
 [optional_hooks]
 "80017100" = "nwii::runtime::decode_rayman_bink_frame"

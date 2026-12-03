@@ -36,9 +36,8 @@ Cross builds link the target's SDL2 from `build/sysroot-arm64` via
 `cmake/toolchains/linux-arm64-zig.cmake` (`-DNWII_SYSTEM_SDL2=ON`), pinned by
 `tools/sysroots/arm64.lock`; `tools/ubuntu-sysroot.py --verify` checks the tree
 against the lock. Do not set `PKG_CONFIG_SYSROOT_DIR` — zig applies `--sysroot`
-to `-L` itself, so prefixing searches the sysroot twice. The suite must match the
-target image: a trixie sysroot ships FFmpeg 7.1 (`libavcodec.so.61`) where noble
-has 6.1 (`.so.60`), so the binary will not load on the board.
+to `-L` itself, so prefixing searches the sysroot twice. Match the sysroot
+suite and library ABI to the target image.
 
 zig emits DWARF even at `-O3`, which turns a ~160 MB release executable into
 ~800 MB; `-g0` is applied by default, and `-DNWII_ARM64_DEBUG_INFO=ON` restores

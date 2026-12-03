@@ -65,7 +65,6 @@ add_library(nwiiruntime STATIC
     src/hle/ax.cpp
     src/hle/ax_hle.cpp
     src/hle/bink_video.cpp
-    src/hle/movie_audio.cpp
     src/hle/ios.cpp
     src/hle/ios_kernel.cpp
     src/hle/virtual_disc.cpp
@@ -90,21 +89,9 @@ add_library(nwiiruntime STATIC
     src/hle/interpreter.cpp
 )
 
-# Optional native decoder for the Rayman Bink hook. Keep a guest-code
-# fallback in exports built without FFmpeg development files.
 # Zig cross builds do not populate CMAKE_LIBRARY_ARCHITECTURE.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(_av_multiarch "${CMAKE_SYSTEM_PROCESSOR}-linux-gnu")
-endif()
-find_path(NWII_AVCODEC_INCLUDE libavcodec/avcodec.h PATH_SUFFIXES ${_av_multiarch})
-find_path(NWII_AVUTIL_INCLUDE libavutil/frame.h PATH_SUFFIXES ${_av_multiarch})
-find_library(NWII_AVCODEC avcodec PATH_SUFFIXES ${_av_multiarch})
-find_library(NWII_AVUTIL avutil PATH_SUFFIXES ${_av_multiarch})
-if(NWII_AVCODEC_INCLUDE AND NWII_AVUTIL_INCLUDE AND NWII_AVCODEC AND NWII_AVUTIL)
-    set_source_files_properties(src/hle/bink_video.cpp PROPERTIES
-        COMPILE_DEFINITIONS NWII_HAVE_BINK_DECODER
-        INCLUDE_DIRECTORIES "${NWII_AVCODEC_INCLUDE};${NWII_AVUTIL_INCLUDE}")
-    target_link_libraries(nwiiruntime PRIVATE "${NWII_AVCODEC}" "${NWII_AVUTIL}")
+    set(_nwii_multiarch "${CMAKE_SYSTEM_PROCESSOR}-linux-gnu")
 endif()
 
 if(NWII_SDL_INCLUDE_DIRS)
@@ -134,8 +121,8 @@ else()
 endif()
 
 # Native Vulkan backend (always compiled in).
-find_path(NWII_VULKAN_INCLUDE vulkan/vulkan.h PATH_SUFFIXES ${_av_multiarch})
-find_library(NWII_VULKAN_LIBRARY vulkan PATH_SUFFIXES ${_av_multiarch})
+find_path(NWII_VULKAN_INCLUDE vulkan/vulkan.h PATH_SUFFIXES ${_nwii_multiarch})
+find_library(NWII_VULKAN_LIBRARY vulkan PATH_SUFFIXES ${_nwii_multiarch})
 if(NOT NWII_VULKAN_INCLUDE OR NOT NWII_VULKAN_LIBRARY)
     message(FATAL_ERROR
         "vulkan/vulkan.h or libvulkan was not found. Install libvulkan-dev "

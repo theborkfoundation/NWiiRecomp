@@ -31,10 +31,11 @@ cd export && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
 Vulkan is built in and is the default backend when no configuration file is
 provided; select `backend = "Vulkan"`, `"OpenGL"`, or `"OpenGLES"` in the
-graphics config. The Wii Remote strap screen, intro video, title screen, and
-save-file menu render on the Mac; lighting, color channels, and other graphics
-features still differ from OpenGL. On macOS, a Vulkan implementation such as
-MoltenVK is required.
+graphics config. The Wii Remote strap screen, title screen, and save-file menu
+render on the Mac; movies are replaced by a silent one-second broadcast test
+card and require no FFmpeg libraries or executable. Lighting, color channels,
+and other graphics features still differ from OpenGL. On macOS, a Vulkan
+implementation such as MoltenVK is required.
 
 ## Controls
 

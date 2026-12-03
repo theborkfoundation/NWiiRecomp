@@ -20,11 +20,8 @@ deliberate way to move. Only arm64 is supported: the Linux ARM64 build targets a
 64-bit aarch64 userland. The cross toolchain finds the tree by default and
 refuses to configure without one.
 
-The suite must match the target image, not merely be "a Debian-family
-archive": sonames differ between releases (Debian trixie ships FFmpeg 7.1 as
-libavcodec.so.61, noble ships 6.1 as libavcodec.so.60), so a sysroot from a
-different release produces a binary the board cannot load. Use --mirror and
---suite to point at a different target's archive.
+The suite must match the target image; library ABIs and sonames differ between
+releases. Use --mirror and --suite to point at a different target archive.
 
 The sysroot is idempotent: packages already unpacked at the same version are
 skipped, so re-running only picks up changes. The tree and the .deb cache are
@@ -48,10 +45,8 @@ import urllib.error
 import urllib.request
 
 # Default archive: Ubuntu noble (24.04) on ports.ubuntu.com, which is what the
-# test board runs. The sysroot must agree with the target image on ABI, not just
-# on glibc: Debian trixie ships FFmpeg 7.1 (libavcodec.so.61) while noble ships
-# 6.1 (libavcodec.so.60), so a trixie sysroot linked against FFmpeg produces a
-# binary the board cannot load. Override with --mirror/--suite for another
+# test board runs. The sysroot must agree with the target image on library ABI.
+# Override with --mirror/--suite for another
 # target; aarch64 Ubuntu is published on the separate ports archive.
 MIRROR = "https://ports.ubuntu.com/ubuntu-ports"
 
@@ -73,12 +68,6 @@ DEFAULT_PACKAGES = [
     # emulator itself only uses the window/KMSDRM paths.
     "libx11-dev",
     "libwayland-dev",
-    # Native Bink decoding. The runtime's CMake treats FFmpeg as optional, so a
-    # build still configures without these - but a sysroot built from this list
-    # should be able to produce the full feature set, and their Depends pull in
-    # the libavcodec/libavutil runtime shared objects the export links against.
-    "libavcodec-dev",
-    "libavutil-dev",
     # Native Vulkan backend (enabled by default in nWiiRuntime). Pulls in
     # vulkan/vulkan.h and libvulkan.so alongside libvulkan1.
     "libvulkan-dev",
@@ -418,7 +407,7 @@ def main():
                         help="archive base URL (default: %s)" % MIRROR)
     parser.add_argument("--components", default="main,universe",
                         help="comma-separated archive components (default: main,universe; "
-                             "SDL2 and FFmpeg live in universe on Ubuntu)")
+                             "SDL2 lives in universe on Ubuntu)")
     parser.add_argument(
         "--dest", default=None, help="sysroot directory (default: build/sysroot-<arch>)"
     )

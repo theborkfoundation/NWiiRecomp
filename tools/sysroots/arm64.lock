@@ -17,10 +17,6 @@ libasound2-dev 1.2.13-1build1 pool/main/a/alsa-lib/libasound2-dev_1.2.13-1build1
 libasound2t64 1.2.13-1build1 pool/main/a/alsa-lib/libasound2t64_1.2.13-1build1_arm64.deb
 libasyncns0 0.8-6build4 pool/main/liba/libasyncns/libasyncns0_0.8-6build4_arm64.deb
 libatomic1 15-20250404-0ubuntu1 pool/main/g/gcc-15/libatomic1_15-20250404-0ubuntu1_arm64.deb
-libavcodec-dev 7:7.1.1-1ubuntu1 pool/universe/f/ffmpeg/libavcodec-dev_7.1.1-1ubuntu1_arm64.deb
-libavcodec61 7:7.1.1-1ubuntu1 pool/universe/f/ffmpeg/libavcodec61_7.1.1-1ubuntu1_arm64.deb
-libavutil-dev 7:7.1.1-1ubuntu1 pool/universe/f/ffmpeg/libavutil-dev_7.1.1-1ubuntu1_arm64.deb
-libavutil59 7:7.1.1-1ubuntu1 pool/universe/f/ffmpeg/libavutil59_7.1.1-1ubuntu1_arm64.deb
 libblkid-dev 2.40.2-14ubuntu1 pool/main/u/util-linux/libblkid-dev_2.40.2-14ubuntu1_arm64.deb
 libblkid1 2.40.2-14ubuntu1 pool/main/u/util-linux/libblkid1_2.40.2-14ubuntu1_arm64.deb
 libbrotli1 1.1.0-2build4 pool/main/b/brotli/libbrotli1_1.1.0-2build4_arm64.deb
@@ -152,8 +148,6 @@ libsoxr0 0.1.3-4build3 pool/universe/libs/libsoxr/libsoxr0_0.1.3-4build3_arm64.d
 libspeex1 1.2.1-3 pool/main/s/speex/libspeex1_1.2.1-3_arm64.deb
 libstdc++6 15-20250404-0ubuntu1 pool/main/g/gcc-15/libstdc++6_15-20250404-0ubuntu1_arm64.deb
 libsvtav1enc2 2.3.0+dfsg-1 pool/universe/s/svt-av1/libsvtav1enc2_2.3.0+dfsg-1_arm64.deb
-libswresample-dev 7:7.1.1-1ubuntu1 pool/universe/f/ffmpeg/libswresample-dev_7.1.1-1ubuntu1_arm64.deb
-libswresample5 7:7.1.1-1ubuntu1 pool/universe/f/ffmpeg/libswresample5_7.1.1-1ubuntu1_arm64.deb
 libsysprof-capture-4-dev 48.0-2 pool/main/s/sysprof/libsysprof-capture-4-dev_48.0-2_arm64.deb
 libsystemd-dev 257.4-1ubuntu3 pool/main/s/systemd/libsystemd-dev_257.4-1ubuntu3_arm64.deb
 libsystemd0 257.4-1ubuntu3 pool/main/s/systemd/libsystemd0_257.4-1ubuntu3_arm64.deb

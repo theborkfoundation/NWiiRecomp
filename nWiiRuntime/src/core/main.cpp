@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "runtime/gx_state.h"
-#include "runtime/movie_audio.h"
 #include "runtime/hw/hw.h"
 #include "runtime/diagnostics.h"
 #include "runtime/perf_overlay.h"
@@ -1483,7 +1482,6 @@ int main(int argc, char **argv) {
         if (SDL_GetQueuedAudioSize(audio_dev) < 1024 * 4 * 2) {
           static int16_t abuf[1024 * 2];
           nwii::runtime::hw::dsp_audio_pull(abuf, 1024);
-          nwii::runtime::movie_audio_mix(abuf, 1024);
           if (const char *rec = std::getenv("NWII_AXREC")) {
             static FILE *rf = std::fopen(rec, "wb");
             if (rf) std::fwrite(abuf, 4, 1024, rf);
