@@ -204,6 +204,7 @@ struct VkVertex {
   float pos[3];
   float col[4];
   float uv[2];
+  float normal[3];
 };
 
 
@@ -770,7 +771,7 @@ bool create_pipeline(VulkanState &s) {
   bindings[2].binding = 2;
   bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
   bindings[2].descriptorCount = 1;
-  bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  bindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
   dsl.bindingCount = 3;
   dsl.pBindings = bindings;
@@ -919,6 +920,18 @@ void append_vertex(VulkanState &s, const VertexData &v) {
     dst->col[3] = v.color[3];
   } else {
     dst->col[0] = dst->col[1] = dst->col[2] = dst->col[3] = 1.0f;
+  }
+  std::fill(std::begin(dst->normal), std::end(dst->normal), 0.f);
+  if (v.has_norm) {
+    const unsigned base = 3 * (v.posMtxIdx & 31);
+    if (!v.pre_xf && base + 9 <= 96) {
+      for (int row = 0; row < 3; ++row)
+        dst->normal[row] = v.norm[0] * g_state.normalMatrices[base + row * 3] +
+                           v.norm[1] * g_state.normalMatrices[base + row * 3 + 1] +
+                           v.norm[2] * g_state.normalMatrices[base + row * 3 + 2];
+    } else {
+      std::copy(std::begin(v.norm), std::end(v.norm), std::begin(dst->normal));
+    }
   }
   const auto uv = VulkanTextureCoord(g_state, v);
   dst->uv[0] = uv[0];
@@ -1513,15 +1526,16 @@ VkPipeline get_pipeline(VulkanState &s, const VulkanState::DrawState &st) {
 
   VkVertexInputBindingDescription vbd{0, sizeof(VkVertex),
                                       VK_VERTEX_INPUT_RATE_VERTEX};
-  VkVertexInputAttributeDescription vad[3]{};
+  VkVertexInputAttributeDescription vad[4]{};
   vad[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VkVertex, pos)};
   vad[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VkVertex, col)};
   vad[2] = {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(VkVertex, uv)};
+  vad[3] = {3, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VkVertex, normal)};
   VkPipelineVertexInputStateCreateInfo vin{
       VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
   vin.vertexBindingDescriptionCount = 1;
   vin.pVertexBindingDescriptions = &vbd;
-  vin.vertexAttributeDescriptionCount = 3;
+  vin.vertexAttributeDescriptionCount = 4;
   vin.pVertexAttributeDescriptions = vad;
 
   VkPipelineInputAssemblyStateCreateInfo ia{

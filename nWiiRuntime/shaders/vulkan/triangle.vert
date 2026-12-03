@@ -5,6 +5,7 @@
 layout(location = 0) in vec3 in_pos;
 layout(location = 1) in vec4 in_color;
 layout(location = 2) in vec2 in_uv;
+layout(location = 3) in vec3 in_normal;
 
 layout(push_constant) uniform U {
     mat4 mvp;
@@ -12,12 +13,84 @@ layout(push_constant) uniform U {
 
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec2 v_uv;
+layout(location = 2) out vec4 v_color1;
+
+// The same per-draw buffer used by the fragment TEV shader. Explicit offsets
+// keep the vertex-only view aligned with VulkanTevUniform's std140 layout.
+layout(set = 0, binding = 2) uniform ChannelU {
+    layout(offset = 2736) vec4 uMatColor[2];
+    vec4 uAmbColor[2];
+    ivec4 uChanCtrl;
+    vec4 uLightCol[8];
+    vec4 uLightPos[8];
+    vec4 uLightDir[8];
+    vec4 uLightCosAtt[8];
+    vec4 uLightDistAtt[8];
+} ch;
+
+
+vec4 dolphin_chan(int chan, vec3 pos, vec3 nrm, vec4 vcol) {
+    int ctrl = ch.uChanCtrl[chan];
+    int actrl = ch.uChanCtrl[chan + 2];
+    bool matsrc_vtx  = (ctrl & 1) != 0;
+    bool lit         = (ctrl & 2) != 0;
+    bool ambsrc_vtx  = (ctrl & 0x40) != 0;
+    int  diffusefunc = (ctrl >> 7) & 3;
+    int  attnfunc    = (ctrl >> 9) & 3;
+    int  lightmask   = ((ctrl >> 2) & 0xF) | (((ctrl >> 11) & 0xF) << 4);
+    bool amatsrc_vtx = (actrl & 1) != 0;
+    bool alit        = (actrl & 2) != 0;
+    bool aambsrc_vtx = (actrl & 0x40) != 0;
+
+    vec4 mat = vec4(matsrc_vtx ? vcol.rgb : ch.uMatColor[chan].rgb,
+                    amatsrc_vtx ? vcol.a : ch.uMatColor[chan].a);
+    vec4 lacc = vec4(lit  ? (ambsrc_vtx  ? vcol.rgb : ch.uAmbColor[chan].rgb) : vec3(1.0),
+                     alit ? (aambsrc_vtx ? vcol.a   : ch.uAmbColor[chan].a)   : 1.0);
+
+    if (lit) {
+        vec3 _normal = normalize(nrm);
+        for (int i = 0; i < 8; ++i) {
+            if ((lightmask & (1 << i)) == 0) continue;
+            vec3 ldir; float attn;
+            if (attnfunc == 3) { // spot
+                ldir = ch.uLightPos[i].xyz - pos;
+                float dist2 = dot(ldir, ldir);
+                float dist = sqrt(dist2);
+                ldir = ldir / dist;
+                attn = max(0.0, dot(ldir, ch.uLightDir[i].xyz));
+                attn = max(0.0, ch.uLightCosAtt[i].x + ch.uLightCosAtt[i].y * attn +
+                                ch.uLightCosAtt[i].z * attn * attn) /
+                       dot(ch.uLightDistAtt[i].xyz, vec3(1.0, dist, dist2));
+            } else if (attnfunc == 1) { // specular
+                ldir = normalize(ch.uLightPos[i].xyz - pos);
+                attn = (dot(_normal, ldir) >= 0.0)
+                           ? max(0.0, dot(_normal, ch.uLightDir[i].xyz)) : 0.0;
+                vec3 cosAttn = ch.uLightCosAtt[i].xyz;
+                vec3 distAttn = (diffusefunc == 0) ? ch.uLightDistAtt[i].xyz
+                                                   : normalize(ch.uLightDistAtt[i].xyz);
+                attn = max(0.0, dot(cosAttn, vec3(1.0, attn, attn * attn))) /
+                       dot(distAttn, vec3(1.0, attn, attn * attn));
+            } else { // none / directional
+                ldir = ch.uLightPos[i].xyz - pos;
+                ldir = (length(ldir) == 0.0) ? _normal : normalize(ldir);
+                attn = 1.0;
+            }
+            float ndl = (diffusefunc == 0) ? 1.0
+                      : ((diffusefunc == 1) ? dot(ldir, _normal)
+                                            : max(0.0, dot(ldir, _normal)));
+            lacc.rgb += attn * ndl * ch.uLightCol[i].rgb;
+            lacc.a   += attn * ndl * ch.uLightCol[i].a;
+        }
+    }
+    return clamp(mat * clamp(lacc, 0.0, 1.0), 0.0, 1.0);
+}
 
 void main() {
     vec4 p = u.mvp * vec4(in_pos, 1.0);
     p.y = -p.y;
     p.z = (p.z + p.w) * 0.5;
     gl_Position = p;
-    v_color = in_color;
+    v_color = dolphin_chan(0, in_pos, in_normal, in_color);
+    v_color1 = dolphin_chan(1, in_pos, in_normal, in_color);
     v_uv = in_uv;
 }

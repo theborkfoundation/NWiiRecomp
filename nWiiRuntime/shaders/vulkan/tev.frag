@@ -9,6 +9,7 @@
 // from the MSL compile), while plain vec4/ivec4 arrays are fine.
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec2 v_uv;
+layout(location = 2) in vec4 v_color1;
 
 layout(set = 0, binding = 1) uniform sampler2D u_tex[8];
 
@@ -30,6 +31,10 @@ layout(set = 0, binding = 2) uniform TevU {
     ivec4 alpha_control;
     vec4 alpha_ref;
     ivec4 texture_flags[16];
+    vec4 mat[2], amb[2];
+    ivec4 chan_ctrl;
+    vec4 light_col[8], light_pos[8], light_dir[8], light_cos[8], light_dist[8];
+    ivec4 color_chan[16];
 } tev;
 
 layout(location = 0) out vec4 out_color;
@@ -111,7 +116,9 @@ void main() {
         float ka = tev.kalpha[i].x;
         vec4 tex = sample_map(rg.z, v_uv);
         if (tev.texture_flags[i].x != 0) tex -= vec4(0.5);
-        vec4 rasw = swz(v_color, tev.rswz[i]);
+        int chan = tev.color_chan[i].x;
+        vec4 raster = chan == 0 ? v_color : chan == 1 ? v_color1 : vec4(0.0, 0.0, 0.0, 1.0);
+        vec4 rasw = swz(raster, tev.rswz[i]);
         tex = swz(tex, tev.tswz[i]);
         vec3 ca = sel_color(cs.x, r0, r1, r2, r3, rasw, tex, kc);
         vec3 cb = sel_color(cs.y, r0, r1, r2, r3, rasw, tex, kc);

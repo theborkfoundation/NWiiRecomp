@@ -21,6 +21,10 @@ using namespace nwii::runtime::gx;
 static GXCommand bp(uint16_t reg, uint32_t value) {
   GXCommand c{}; c.type = GXCommandType::BPRegister; c.reg = reg; c.val = value; return c;
 }
+static GXCommand xf(uint16_t reg, uint32_t value) {
+  GXCommand c{}; c.type = GXCommandType::XFRegister; c.reg = reg;
+  float bits; std::memcpy(&bits, &value, sizeof(bits)); c.payload.push_back(bits); return c;
+}
 static GXCommand rectangle(float x0, float x1, float y0, float y1,
                            float u0, float u1, bool textured) {
   GXCommand c{}; c.type = GXCommandType::DrawPrimitive; c.prim_type = 0x80;
@@ -49,6 +53,8 @@ int main() {
   auto renderer = IRenderer::Create(); renderer->Initialize(w);
   constexpr uint32_t address = 0x1000;
   std::vector<GXCommand> cmds;
+  // Use vertex material color for the EFB tests.
+  cmds.push_back(xf(0x100e, 1)); cmds.push_back(xf(0x1010, 1));
   // TEV stage: zero + texture * raster color. Set the identity swap table.
   cmds.push_back(bp(0xf6, 4)); cmds.push_back(bp(0xf7, 14));
   cmds.push_back(bp(0x28, 1u << 6));
@@ -135,6 +141,46 @@ int main() {
     ok=false;
   }
   SDL_FreeSurface(image); std::remove(tev_path.c_str());
+  // Both quads have red vertices. Channel 0 takes its material RGB from XF,
+  // so its first draw must be black and the second must be red. This is the
+  // same distinction used by an offset text shadow and its foreground.
+  g_stat_frames=8;
+  renderer->Render({bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 10u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      xf(0x100e, 0), xf(0x1010, 1), xf(0x100c, 0x000000ff),
+      quad(-1,0,0,1,false), xf(0x100c, 0xff0000ff), quad(0,1,0,1,false)});
+  renderer->Present();
+  const std::string material_path=prefix+"_8.bmp";
+  image=SDL_LoadBMP(material_path.c_str());
+  if (!image) { std::fprintf(stderr, "material capture: %s\n", SDL_GetError()); return 1; }
+  const auto shadow=sample(160,240), foreground=sample(480,240);
+  if (!(shadow[0]<40 && shadow[1]<40 && shadow[2]<40 &&
+        foreground[0]>200 && foreground[1]<40 && foreground[2]<40)) {
+    std::fprintf(stderr, "material color mismatch: shadow=%u,%u,%u foreground=%u,%u,%u\n",
+        shadow[0],shadow[1],shadow[2],foreground[0],foreground[1],foreground[2]);
+    ok=false;
+  }
+  SDL_FreeSurface(image); std::remove(material_path.c_str());
+  // Stage order can select either raster channel. Channel 1 uses the XF
+  // material and ambient register with lighting enabled and no lights;
+  // channel 0 uses the red vertex color.
+  g_stat_frames=9;
+  renderer->Render({xf(0x100f, 2), xf(0x1011, 1),
+      xf(0x100d, 0xffffffff), xf(0x100b, 0x0000ffff),
+      bp(0x28, (1u<<6) | (1u<<7)), quad(-1,0,0,1,false),
+      xf(0x100e, 1), bp(0x28, 1u<<6), quad(0,1,0,1,false)});
+  renderer->Present();
+  const std::string channel_path=prefix+"_9.bmp";
+  image=SDL_LoadBMP(channel_path.c_str());
+  if (!image) { std::fprintf(stderr, "channel capture: %s\n", SDL_GetError()); return 1; }
+  const auto channel1=sample(160,240), channel0=sample(480,240);
+  if (!(channel1[2]>200 && channel1[0]<40 && channel1[1]<40 &&
+        channel0[0]>200 && channel0[1]<40 && channel0[2]<40)) {
+    std::fprintf(stderr, "raster channel mismatch: channel1=%u,%u,%u channel0=%u,%u,%u\n",
+        channel1[0],channel1[1],channel1[2],channel0[0],channel0[1],channel0[2]);
+    ok=false;
+  }
+  SDL_FreeSurface(image); std::remove(channel_path.c_str());
   std::remove((prefix+"_1.bmp").c_str());
   std::remove((prefix+"_2.bmp").c_str());
   std::remove((prefix+"_4.bmp").c_str());

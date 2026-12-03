@@ -103,7 +103,8 @@ if(Python3_Interpreter_FOUND AND NWII_GLSLANG_VALIDATOR AND NWII_SPIRV_VAL AND N
   add_test(NAME vulkan_tev_shader
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verify_vulkan_tev_shader.py"
       "${NWII_GLSLANG_VALIDATOR}" "${NWII_SPIRV_VAL}" "${NWII_SPIRV_DIS}"
-      "${PROJECT_SOURCE_DIR}/nWiiRuntime/shaders/vulkan/tev.frag")
+      "${PROJECT_SOURCE_DIR}/nWiiRuntime/shaders/vulkan/tev.frag"
+      "${PROJECT_SOURCE_DIR}/nWiiRuntime/shaders/vulkan/triangle.vert")
 endif()
 
 if(NWII_ENABLE_VULKAN)
