@@ -35,6 +35,11 @@ layout(set = 0, binding = 2) uniform ChannelU {
 } ch;
 
 
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+    float len2 = dot(v, v);
+    return len2 > 0.0 ? v * inversesqrt(len2) : fallback;
+}
+
 vec4 dolphin_chan(int chan, vec3 pos, vec3 nrm, vec4 vcol) {
     int ctrl = ch.uChanCtrl[chan];
     int actrl = ch.uChanCtrl[chan + 2];
@@ -55,7 +60,7 @@ vec4 dolphin_chan(int chan, vec3 pos, vec3 nrm, vec4 vcol) {
 
 #ifndef FAST_UNLIT
     if (lit) {
-        vec3 _normal = normalize(nrm);
+        vec3 _normal = safe_normalize(nrm, vec3(0.0, 0.0, 1.0));
         for (int i = 0; i < 8; ++i) {
             if ((lightmask & (1 << i)) == 0) continue;
             vec3 ldir; float attn;
@@ -63,23 +68,26 @@ vec4 dolphin_chan(int chan, vec3 pos, vec3 nrm, vec4 vcol) {
                 ldir = ch.uLightPos[i].xyz - pos;
                 float dist2 = dot(ldir, ldir);
                 float dist = sqrt(dist2);
-                ldir = ldir / dist;
+                ldir = dist > 0.0 ? ldir / dist : _normal;
                 attn = max(0.0, dot(ldir, ch.uLightDir[i].xyz));
-                attn = max(0.0, ch.uLightCosAtt[i].x + ch.uLightCosAtt[i].y * attn +
-                                ch.uLightCosAtt[i].z * attn * attn) /
-                       dot(ch.uLightDistAtt[i].xyz, vec3(1.0, dist, dist2));
+                float spot_den = dot(ch.uLightDistAtt[i].xyz, vec3(1.0, dist, dist2));
+                attn = spot_den != 0.0
+                    ? max(0.0, ch.uLightCosAtt[i].x + ch.uLightCosAtt[i].y * attn +
+                               ch.uLightCosAtt[i].z * attn * attn) / spot_den
+                    : 0.0;
             } else if (attnfunc == 1) { // specular
-                ldir = normalize(ch.uLightPos[i].xyz - pos);
+                ldir = safe_normalize(ch.uLightPos[i].xyz - pos, _normal);
                 attn = (dot(_normal, ldir) >= 0.0)
                            ? max(0.0, dot(_normal, ch.uLightDir[i].xyz)) : 0.0;
                 vec3 cosAttn = ch.uLightCosAtt[i].xyz;
                 vec3 distAttn = (diffusefunc == 0) ? ch.uLightDistAtt[i].xyz
-                                                   : normalize(ch.uLightDistAtt[i].xyz);
-                attn = max(0.0, dot(cosAttn, vec3(1.0, attn, attn * attn))) /
-                       dot(distAttn, vec3(1.0, attn, attn * attn));
+                                                   : safe_normalize(ch.uLightDistAtt[i].xyz, vec3(1.0, 0.0, 0.0));
+                float spec_den = dot(distAttn, vec3(1.0, attn, attn * attn));
+                attn = spec_den != 0.0
+                    ? max(0.0, dot(cosAttn, vec3(1.0, attn, attn * attn))) / spec_den
+                    : 0.0;
             } else { // none / directional
-                ldir = ch.uLightPos[i].xyz - pos;
-                ldir = (length(ldir) == 0.0) ? _normal : normalize(ldir);
+                ldir = safe_normalize(ch.uLightPos[i].xyz - pos, _normal);
                 attn = 1.0;
             }
             float ndl = (diffusefunc == 0) ? 1.0

@@ -56,7 +56,6 @@ add_library(nwiiruntime STATIC
     src/hle/gx/fifo_parser.cpp
     src/hle/gx/gx_matrix_seam.cpp
     src/hle/gx/gx_state_seam.cpp
-    src/hle/gx/gx_state_seam.cpp
     src/hle/gx/renderer_gl.cpp
     src/hle/gx/renderer_vulkan.cpp
     src/hle/gx/renderer_factory.cpp
@@ -189,8 +188,3 @@ target_include_directories(nwiiruntime PUBLIC
 # working directory. Place them next to the built executable so a run from the
 # build directory finds them.
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/assets DESTINATION ${CMAKE_BINARY_DIR})
-
-# add_executable(nwiiruntime_exe src/main.cpp)
-# target_link_libraries(nwiiruntime_exe PRIVATE nwiiruntime)
-
-# target_link_libraries(nwiiruntime_exe PRIVATE nwiirecomp_lib)

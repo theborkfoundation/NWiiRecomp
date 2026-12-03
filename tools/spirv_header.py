@@ -37,21 +37,19 @@ def array(name: str, ws) -> str:
 
 def main() -> None:
     vert = words(SHADERS / "triangle.vert.spv")
-    frag = words(SHADERS / "triangle.frag.spv")
     header = '''#pragma once
 #include <cstdint>
 
-// Generated from nWiiRuntime/shaders/vulkan/*.{vert,frag} with
-// glslangValidator 11:16.4.0 (-V --target-env vulkan1.0); regenerate with
+// Generated from nWiiRuntime/shaders/vulkan/triangle.vert with
+// glslangValidator (-V --target-env vulkan1.0 -Os); regenerate with
 // tools/spirv_header.py rather than editing by hand.
 namespace nwii::runtime::gx::vk_shaders {
 
 %s
-%s
 } // namespace nwii::runtime::gx::vk_shaders
-''' % (array("kTriangleVert", vert), array("kTriangleFrag", frag))
+''' % array("kTriangleVert", vert)
     OUT.write_text(header)
-    print(f"wrote {OUT.relative_to(ROOT)} ({len(vert)} + {len(frag)} words)")
+    print(f"wrote {OUT.relative_to(ROOT)} ({len(vert)} words)")
 
 
 if __name__ == "__main__":

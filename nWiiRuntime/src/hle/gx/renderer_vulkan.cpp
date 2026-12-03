@@ -42,13 +42,42 @@ namespace {
 constexpr uint32_t kEfbWidth = 640;
 constexpr uint32_t kEfbHeight = 480;
 
+constexpr uint32_t kFramesInFlight = 2;
+constexpr VkDeviceSize kStagingSlabBytes = 4u * 1024u * 1024u;
+constexpr VkDeviceSize kTexturePoolSlabBytes = 16u * 1024u * 1024u;
+constexpr VkDeviceSize kFrameVbBytes = 6u * 1024u * 1024u;
+constexpr uint32_t kMaxTevDraws = 8192;
+constexpr size_t kMaxCachedTextures = 512;
+constexpr size_t kTargetCachedTextures = 384;
+
+struct MemSpan {
+  VkDeviceSize offset = 0;
+  VkDeviceSize size = 0;
+};
+
+struct MemSlab {
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  uint32_t type_index = 0;
+  VkDeviceSize size = 0;
+  std::vector<MemSpan> free_spans;
+};
+
+struct SubAlloc {
+  int slab = -1;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  VkDeviceSize offset = 0;
+  VkDeviceSize size = 0;
+};
+
 // One uploaded GX texture: image, view and sampler.
 struct TextureEntry {
   VkImage image = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
+  SubAlloc alloc;
   VkImageView view = VK_NULL_HANDLE;
   VkSampler sampler = VK_NULL_HANDLE;
   uint32_t width = 0, height = 0, format = 0;
+  uint64_t last_used = 0;
 };
 
 struct TextureTupleKey {
@@ -125,22 +154,60 @@ struct VulkanState {
   VkFramebuffer efb_framebuffer = VK_NULL_HANDLE;
 
   VkCommandPool pool = VK_NULL_HANDLE;
-  VkCommandBuffer cmd = VK_NULL_HANDLE;
-
-  VkSemaphore sem_image = VK_NULL_HANDLE;
-  // A present wait may outlive the submit fence. Reuse a semaphore only after
+  // A present wait may outlive the frame fence. Reuse a semaphore only after
   // the associated swapchain image has been acquired again.
   std::vector<VkSemaphore> sem_draw;
-  VkFence fence = VK_NULL_HANDLE;
 
   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
   VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
-  VkDescriptorPool tev_pool = VK_NULL_HANDLE;
-  VkBuffer tev_buffer = VK_NULL_HANDLE;
-  VkDeviceMemory tev_memory = VK_NULL_HANDLE;
-  void *tev_ptr = nullptr;
   VkDeviceSize tev_stride = 0;
-  std::unordered_map<TextureTupleKey, VkDescriptorSet, TextureTupleKeyHash> tex_sets;
+  VkDeviceSize staging_align = 16;
+
+  struct PendingUpload {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkImage image = VK_NULL_HANDLE;
+    uint32_t width = 0, height = 0;
+  };
+  struct OverflowBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+  };
+  struct RetiredTexture {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    SubAlloc alloc;
+    VkDeviceMemory own_memory = VK_NULL_HANDLE;
+  };
+  struct FrameSlot {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkSemaphore sem_image = VK_NULL_HANDLE;
+    VkDescriptorPool tev_pool = VK_NULL_HANDLE;
+    std::unordered_map<TextureTupleKey, VkDescriptorSet, TextureTupleKeyHash> tex_sets;
+    bool reset_pool = false;
+    VkBuffer vb = VK_NULL_HANDLE;
+    VkDeviceMemory vb_memory = VK_NULL_HANDLE;
+    void *vb_ptr = nullptr;
+    VkDeviceSize vb_capacity = 0;
+    VkBuffer tev_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory tev_memory = VK_NULL_HANDLE;
+    void *tev_ptr = nullptr;
+    VkBuffer staging_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory staging_memory = VK_NULL_HANDLE;
+    uint8_t *staging_ptr = nullptr;
+    VkDeviceSize staging_capacity = 0;
+    VkDeviceSize staging_used = 0;
+    std::vector<PendingUpload> uploads;
+    std::vector<OverflowBuffer> overflow_uploads;
+    std::vector<RetiredTexture> retired;
+  };
+  FrameSlot frames_ring[kFramesInFlight]{};
+  uint32_t cur_frame = 0;
+  bool slot_ready = false;
+
+  std::vector<MemSlab> tex_slabs;
   TextureEntry white_texture;
   std::unordered_map<VulkanTextureKey, TextureEntry, VulkanTextureKeyHash> textures;
   // Entries remain alive while earlier commands can reference them, including
@@ -148,18 +215,7 @@ struct VulkanState {
   std::vector<std::unique_ptr<EfbTexture>> efb_textures;
   std::unordered_map<uint32_t, EfbTexture *> efb_by_address;
   VkSampler efb_samplers[3][3]{};
-  struct PendingUpload {
-    VkBuffer buffer;
-    VkDeviceMemory memory;
-    VkImage image;
-    uint32_t width, height;
-  };
-  std::vector<PendingUpload> uploads;
 
-  VkBuffer vb = VK_NULL_HANDLE;
-  VkDeviceMemory vb_memory = VK_NULL_HANDLE;
-  void *vb_ptr = nullptr;
-  VkDeviceSize vb_capacity = 0;
   uint32_t vb_used = 0;
 
   enum VertVariant : uint8_t {
@@ -228,10 +284,10 @@ struct VulkanState {
   bool efb_initialized = false;
   bool frame_clear_color = false;
   std::array<float, 4> frame_clear{};
-  static constexpr uint32_t kMaxTevDraws = 16384;
   VulkanTevUniform last_tev{};
   bool last_tev_lit = false;
   uint32_t tev_used = 0;
+  double last_wait_ms = 0.0;
   std::unordered_map<uint64_t, VkPipeline> pipelines;
 
   VkShaderModule vert_modules[VERT_COUNT]{};
@@ -271,7 +327,8 @@ void check(VkResult r, const char *what) {
 }
 
 uint32_t find_memory_type(VulkanState &s, uint32_t type_bits,
-                          VkMemoryPropertyFlags want) {
+                          VkMemoryPropertyFlags want,
+                          const char *what = "memory allocation") {
   VkPhysicalDeviceMemoryProperties mp;
   vkGetPhysicalDeviceMemoryProperties(s.phys, &mp);
   for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
@@ -279,6 +336,18 @@ uint32_t find_memory_type(VulkanState &s, uint32_t type_bits,
         (mp.memoryTypes[i].propertyFlags & want) == want)
       return i;
   }
+  if (want == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && type_bits != 0) {
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      std::cerr << "[VK] warning: DEVICE_LOCAL memory unavailable for " << what
+                << "; falling back to first compatible type" << std::endl;
+    }
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+      if (type_bits & (1u << i)) return i;
+    }
+  }
+  fatal(what, VK_ERROR_FEATURE_NOT_PRESENT);
   return 0;
 }
 
@@ -641,9 +710,24 @@ bool create_swapchain(VulkanState &s) {
   VkExtent2D extent = caps.currentExtent;
   if (extent.width == 0xFFFFFFFFu) {
     int w = 0, h = 0;
-    SDL_GetWindowSize(s.window, &w, &h);
-    extent.width = (uint32_t)w;
-    extent.height = (uint32_t)h;
+    SDL_Vulkan_GetDrawableSize(s.window, &w, &h);
+    if (w <= 0 || h <= 0) SDL_GetWindowSize(s.window, &w, &h);
+    extent.width = (uint32_t)std::max(0, w);
+    extent.height = (uint32_t)std::max(0, h);
+  }
+  if (extent.width == 0 || extent.height == 0) {
+    s.swapchain = VK_NULL_HANDLE;
+    s.extent = {0, 0};
+    return true;
+  }
+  extent.width = std::clamp(extent.width, caps.minImageExtent.width,
+                            caps.maxImageExtent.width);
+  extent.height = std::clamp(extent.height, caps.minImageExtent.height,
+                             caps.maxImageExtent.height);
+  if (extent.width == 0 || extent.height == 0) {
+    s.swapchain = VK_NULL_HANDLE;
+    s.extent = {0, 0};
+    return true;
   }
 
   uint32_t count = caps.minImageCount + 1;
@@ -736,7 +820,8 @@ const ShotConfig &shot_config() {
   return cfg;
 }
 
-void write_bmp(const char *path, const uint8_t *rgba, int w, int h) {
+void write_bmp(const char *path, const uint8_t *pixels, int w, int h,
+               VkFormat fmt) {
   FILE *f = std::fopen(path, "wb");
   if (!f) return;
   const uint32_t row = (uint32_t)w * 3u;
@@ -758,11 +843,13 @@ void write_bmp(const char *path, const uint8_t *rgba, int w, int h) {
   std::memcpy(&head[28], &bpp, 2);
   std::memcpy(&head[34], &size, 4);
   std::fwrite(head, 1, sizeof(head), f);
+  const bool bgra = (fmt == VK_FORMAT_B8G8R8A8_UNORM);
   const uint8_t zero[3] = {0, 0, 0};
   for (int y = h - 1; y >= 0; --y) {
-    const uint8_t *p = rgba + (size_t)y * w * 4;
+    const uint8_t *p = pixels + (size_t)y * w * 4;
     for (int x = 0; x < w; ++x) {
-      const uint8_t bgr[3] = {p[x * 4 + 2], p[x * 4 + 1], p[x * 4 + 0]};
+      const uint8_t *px = p + x * 4;
+      const uint8_t bgr[3] = {bgra ? px[0] : px[2], px[1], bgra ? px[2] : px[0]};
       std::fwrite(bgr, 1, 3, f);
     }
     if (pad) std::fwrite(zero, 1, pad, f);
@@ -940,63 +1027,179 @@ bool create_pipeline(VulkanState &s) {
   check(vkCreatePipelineLayout(s.device, &plci, nullptr, &s.pipeline_layout),
         "pipeline layout");
 
-  {
-    constexpr uint32_t max_sets = 4096;
-    constexpr uint32_t max_draws = VulkanState::kMaxTevDraws;
-    VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * max_sets},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, max_sets}};
-    VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pool.maxSets = max_sets;
-    pool.poolSizeCount = 2;
-    pool.pPoolSizes = sizes;
-    check(vkCreateDescriptorPool(s.device, &pool, nullptr, &s.tev_pool), "TEV descriptor pool");
-    VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(s.phys, &props);
-    const VkDeviceSize align = props.limits.minUniformBufferOffsetAlignment;
-    s.tev_stride = (sizeof(VulkanTevUniform) + align - 1) / align * align;
-    if (sizeof(VulkanTevUniform) > props.limits.maxUniformBufferRange)
-      fatal("TEV uniform range unsupported", VK_ERROR_FEATURE_NOT_PRESENT);
-    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = s.tev_stride * max_draws;
-    info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-    check(vkCreateBuffer(s.device, &info, nullptr, &s.tev_buffer), "TEV buffer");
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(s.device, s.tev_buffer, &req);
-    VkMemoryAllocateInfo mem{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mem.allocationSize = req.size;
-    mem.memoryTypeIndex = find_memory_type(s, req.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    check(vkAllocateMemory(s.device, &mem, nullptr, &s.tev_memory), "TEV memory");
-    check(vkBindBufferMemory(s.device, s.tev_buffer, s.tev_memory, 0), "TEV bind");
-    check(vkMapMemory(s.device, s.tev_memory, 0, VK_WHOLE_SIZE, 0, &s.tev_ptr), "TEV map");
-  }
+  VkPhysicalDeviceProperties props;
+  vkGetPhysicalDeviceProperties(s.phys, &props);
+  const VkDeviceSize align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 1);
+  s.tev_stride = (sizeof(VulkanTevUniform) + align - 1) / align * align;
+  if (sizeof(VulkanTevUniform) > props.limits.maxUniformBufferRange)
+    fatal("TEV uniform range unsupported", VK_ERROR_FEATURE_NOT_PRESENT);
+  s.staging_align = std::max<VkDeviceSize>(
+      props.limits.optimalBufferCopyOffsetAlignment, 16);
 
-  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-  bci.size = 12u * 1024u * 1024u;
-  bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-  bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  check(vkCreateBuffer(s.device, &bci, nullptr, &s.vb), "vertex buffer");
-  VkMemoryRequirements vreq;
-  vkGetBufferMemoryRequirements(s.device, s.vb, &vreq);
-  VkMemoryAllocateInfo vmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-  vmai.allocationSize = vreq.size;
-  vmai.memoryTypeIndex = find_memory_type(
-      s, vreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-  check(vkAllocateMemory(s.device, &vmai, nullptr, &s.vb_memory), "vb memory");
-  check(vkBindBufferMemory(s.device, s.vb, s.vb_memory, 0), "vb bind");
-  check(vkMapMemory(s.device, s.vb_memory, 0, VK_WHOLE_SIZE, 0, &s.vb_ptr),
-        "vb map");
-  s.vb_capacity = bci.size;
+  auto alloc_host_buf = [&](VkDeviceSize bytes, VkBufferUsageFlags usage,
+                            VkBuffer &buf, VkDeviceMemory &mem, void **mapped,
+                            const char *label) {
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = bytes;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    check(vkCreateBuffer(s.device, &bci, nullptr, &buf), label);
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(s.device, buf, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = find_memory_type(
+        s, req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        label);
+    check(vkAllocateMemory(s.device, &mai, nullptr, &mem), label);
+    check(vkBindBufferMemory(s.device, buf, mem, 0), label);
+    check(vkMapMemory(s.device, mem, 0, VK_WHOLE_SIZE, 0, mapped), label);
+  };
+
+  constexpr uint32_t max_sets = 4096;
+  VkDescriptorPoolSize sizes[] = {
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * max_sets},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, max_sets}};
+  VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pool.maxSets = max_sets;
+  pool.poolSizeCount = 2;
+  pool.pPoolSizes = sizes;
+
+  for (uint32_t fi = 0; fi < kFramesInFlight; ++fi) {
+    auto &f = s.frames_ring[fi];
+    check(vkCreateDescriptorPool(s.device, &pool, nullptr, &f.tev_pool),
+          "TEV descriptor pool");
+    alloc_host_buf(s.tev_stride * kMaxTevDraws, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                   f.tev_buffer, f.tev_memory, &f.tev_ptr, "TEV buffer");
+    alloc_host_buf(kFrameVbBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                   f.vb, f.vb_memory, &f.vb_ptr, "vertex buffer");
+    f.vb_capacity = kFrameVbBytes;
+    void *staging_mapped = nullptr;
+    alloc_host_buf(kStagingSlabBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                   f.staging_buffer, f.staging_memory, &staging_mapped,
+                   "staging slab");
+    f.staging_ptr = static_cast<uint8_t *>(staging_mapped);
+    f.staging_capacity = kStagingSlabBytes;
+  }
 
   return true;
 }
 
+VulkanState::FrameSlot &active_slot(VulkanState &s) {
+  return s.frames_ring[s.cur_frame];
+}
+
+void tex_pool_free(VulkanState &s, const SubAlloc &a);
+
+void wait_and_recycle_slot(VulkanState &s, uint32_t fi) {
+  auto &f = s.frames_ring[fi];
+  using clock = std::chrono::steady_clock;
+  const auto w0 = clock::now();
+  check(vkWaitForFences(s.device, 1, &f.fence, VK_TRUE, 5000000000ull),
+        "frame fence wait");
+  const auto w1 = clock::now();
+  s.last_wait_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
+  for (const auto &r : f.retired) {
+    if (r.sampler) vkDestroySampler(s.device, r.sampler, nullptr);
+    if (r.view) vkDestroyImageView(s.device, r.view, nullptr);
+    if (r.image) vkDestroyImage(s.device, r.image, nullptr);
+    if (r.alloc.slab >= 0) tex_pool_free(s, r.alloc);
+    if (r.own_memory) vkFreeMemory(s.device, r.own_memory, nullptr);
+  }
+  f.retired.clear();
+  for (const auto &o : f.overflow_uploads) {
+    vkDestroyBuffer(s.device, o.buffer, nullptr);
+    vkFreeMemory(s.device, o.memory, nullptr);
+  }
+  f.overflow_uploads.clear();
+  f.uploads.clear();
+  f.staging_used = 0;
+  if (f.reset_pool || f.tex_sets.size() >= 2048) {
+    check(vkResetDescriptorPool(s.device, f.tev_pool, 0), "TEV pool reset");
+    f.tex_sets.clear();
+    f.reset_pool = false;
+  }
+}
+
+void ensure_slot_ready(VulkanState &s) {
+  if (!s.slot_ready) {
+    wait_and_recycle_slot(s, s.cur_frame);
+    s.slot_ready = true;
+  }
+}
+
+SubAlloc tex_pool_alloc(VulkanState &s, const VkMemoryRequirements &req) {
+  const uint32_t type_idx = find_memory_type(
+      s, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      "texture pool");
+  const VkDeviceSize align = std::max<VkDeviceSize>(req.alignment, 1);
+  for (size_t si = 0; si < s.tex_slabs.size(); ++si) {
+    auto &slab = s.tex_slabs[si];
+    if (slab.type_index != type_idx) continue;
+    for (size_t fi = 0; fi < slab.free_spans.size(); ++fi) {
+      const MemSpan span = slab.free_spans[fi];
+      const VkDeviceSize aligned = (span.offset + align - 1) & ~(align - 1);
+      if (aligned + req.size <= span.offset + span.size) {
+        const VkDeviceSize tail_start = aligned + req.size;
+        const VkDeviceSize tail_size = (span.offset + span.size) - tail_start;
+        slab.free_spans.erase(slab.free_spans.begin() + (ptrdiff_t)fi);
+        size_t ins_at = fi;
+        if (aligned > span.offset) {
+          slab.free_spans.insert(slab.free_spans.begin() + (ptrdiff_t)ins_at++,
+                                 {span.offset, aligned - span.offset});
+        }
+        if (tail_size > 0) {
+          slab.free_spans.insert(slab.free_spans.begin() + (ptrdiff_t)ins_at,
+                                 {tail_start, tail_size});
+        }
+        return {(int)si, slab.memory, aligned, req.size};
+      }
+    }
+  }
+  const VkDeviceSize slab_bytes = std::max(kTexturePoolSlabBytes, req.size);
+  MemSlab slab;
+  slab.type_index = type_idx;
+  slab.size = slab_bytes;
+  VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  mai.allocationSize = slab_bytes;
+  mai.memoryTypeIndex = type_idx;
+  check(vkAllocateMemory(s.device, &mai, nullptr, &slab.memory),
+        "texture pool slab");
+  if (slab_bytes > req.size)
+    slab.free_spans.push_back({req.size, slab_bytes - req.size});
+  const int idx = (int)s.tex_slabs.size();
+  s.tex_slabs.push_back(std::move(slab));
+  return {idx, s.tex_slabs[(size_t)idx].memory, 0, req.size};
+}
+
+void tex_pool_free(VulkanState &s, const SubAlloc &a) {
+  if (a.slab < 0 || (size_t)a.slab >= s.tex_slabs.size() || !a.size) return;
+  auto &spans = s.tex_slabs[(size_t)a.slab].free_spans;
+  auto it = std::lower_bound(
+      spans.begin(), spans.end(), a.offset,
+      [](const MemSpan &sp, VkDeviceSize off) { return sp.offset < off; });
+  it = spans.insert(it, {a.offset, a.size});
+  if (it != spans.begin()) {
+    auto prev = std::prev(it);
+    if (prev->offset + prev->size == it->offset) {
+      prev->size += it->size;
+      spans.erase(it);
+      it = prev;
+    }
+  }
+  auto next = std::next(it);
+  if (next != spans.end() && it->offset + it->size == next->offset) {
+    it->size += next->size;
+    spans.erase(next);
+  }
+}
+
 void append_vertex(VulkanState &s, const VertexData &v) {
-  if (!s.vb_ptr) return;
-  if ((VkDeviceSize)(s.vb_used + 1) * sizeof(VkVertex) > s.vb_capacity) return;
-  VkVertex *dst = static_cast<VkVertex *>(s.vb_ptr) + s.vb_used;
+  auto &slot = active_slot(s);
+  if (!slot.vb_ptr) return;
+  if ((VkDeviceSize)(s.vb_used + 1) * sizeof(VkVertex) > slot.vb_capacity) return;
+  VkVertex *dst = static_cast<VkVertex *>(slot.vb_ptr) + s.vb_used;
   float x = v.pos[0], y = v.pos[1], z = v.pos[2];
   if (!v.pre_xf) {
     // Object space: apply the per-draw position matrix, as the GL renderer
@@ -1152,30 +1355,48 @@ VkSampler get_efb_sampler(VulkanState &s, uint8_t wrap_s, uint8_t wrap_t) {
   return cached;
 }
 
-// Upload RGBA8 pixels and bind them through a fresh descriptor set.
+// Upload RGBA8 pixels using the active frame's linear staging slab and pooled
+// device-local texture memory.
 bool upload_texture(VulkanState &s, TextureEntry &out, const void *pixels,
                     uint32_t width, uint32_t height, uint8_t wrap_s,
                     uint8_t wrap_t) {
-  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-  bci.size = (VkDeviceSize)width * height * 4;
-  bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-  VkBuffer staging = VK_NULL_HANDLE;
-  VkDeviceMemory staging_memory = VK_NULL_HANDLE;
-  check(vkCreateBuffer(s.device, &bci, nullptr, &staging), "staging buffer");
-  VkMemoryRequirements sreq;
-  vkGetBufferMemoryRequirements(s.device, staging, &sreq);
-  VkMemoryAllocateInfo smai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-  smai.allocationSize = sreq.size;
-  smai.memoryTypeIndex = find_memory_type(
-      s, sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-  check(vkAllocateMemory(s.device, &smai, nullptr, &staging_memory), "staging mem");
-  check(vkBindBufferMemory(s.device, staging, staging_memory, 0), "staging bind");
-  void *mapped = nullptr;
-  check(vkMapMemory(s.device, staging_memory, 0, VK_WHOLE_SIZE, 0, &mapped),
-        "staging map");
-  std::memcpy(mapped, pixels, (size_t)width * height * 4);
-  vkUnmapMemory(s.device, staging_memory);
+  ensure_slot_ready(s);
+  auto &slot = active_slot(s);
+  const VkDeviceSize byte_size = (VkDeviceSize)width * height * 4;
+  const VkDeviceSize align = std::max<VkDeviceSize>(s.staging_align, 4);
+  const VkDeviceSize aligned_off = (slot.staging_used + align - 1) & ~(align - 1);
+  VkBuffer src_buf = VK_NULL_HANDLE;
+  VkDeviceSize src_off = 0;
+  if (slot.staging_ptr && aligned_off + byte_size <= slot.staging_capacity) {
+    std::memcpy(slot.staging_ptr + aligned_off, pixels, (size_t)byte_size);
+    src_buf = slot.staging_buffer;
+    src_off = aligned_off;
+    slot.staging_used = aligned_off + byte_size;
+  } else {
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = byte_size;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VkBuffer staging = VK_NULL_HANDLE;
+    VkDeviceMemory staging_memory = VK_NULL_HANDLE;
+    check(vkCreateBuffer(s.device, &bci, nullptr, &staging), "staging buffer");
+    VkMemoryRequirements sreq;
+    vkGetBufferMemoryRequirements(s.device, staging, &sreq);
+    VkMemoryAllocateInfo smai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    smai.allocationSize = sreq.size;
+    smai.memoryTypeIndex = find_memory_type(
+        s, sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        "staging mem");
+    check(vkAllocateMemory(s.device, &smai, nullptr, &staging_memory), "staging mem");
+    check(vkBindBufferMemory(s.device, staging, staging_memory, 0), "staging bind");
+    void *mapped = nullptr;
+    check(vkMapMemory(s.device, staging_memory, 0, VK_WHOLE_SIZE, 0, &mapped),
+          "staging map");
+    std::memcpy(mapped, pixels, (size_t)byte_size);
+    vkUnmapMemory(s.device, staging_memory);
+    src_buf = staging;
+    slot.overflow_uploads.push_back({staging, staging_memory});
+  }
 
   VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   ici.imageType = VK_IMAGE_TYPE_2D;
@@ -1190,22 +1411,18 @@ bool upload_texture(VulkanState &s, TextureEntry &out, const void *pixels,
   check(vkCreateImage(s.device, &ici, nullptr, &out.image), "texture image");
   VkMemoryRequirements ireq;
   vkGetImageMemoryRequirements(s.device, out.image, &ireq);
-  VkMemoryAllocateInfo imai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-  imai.allocationSize = ireq.size;
-  imai.memoryTypeIndex =
-      find_memory_type(s, ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-  check(vkAllocateMemory(s.device, &imai, nullptr, &out.memory), "texture memory");
-  check(vkBindImageMemory(s.device, out.image, out.memory, 0), "texture bind");
+  out.alloc = tex_pool_alloc(s, ireq);
+  check(vkBindImageMemory(s.device, out.image, out.alloc.memory, out.alloc.offset),
+        "texture bind");
 
-  // The copy is recorded into the frame's command buffer, so a texture costs no
-  // queue wait of its own: the guest keeps running while the image is
-  // transitioned and filled ahead of the draw that samples it.
-  s.uploads.push_back({staging, staging_memory, out.image, width, height});
+  // The copy is recorded into the frame's command buffer ahead of the draws.
+  slot.uploads.push_back({src_buf, src_off, out.image, width, height});
 
   configure_texture(s, out, VK_FORMAT_R8G8B8A8_UNORM, wrap_s, wrap_t);
 
   out.width = width;
   out.height = height;
+  out.last_used = s.frames;
   return true;
 }
 
@@ -1308,7 +1525,10 @@ BoundTexture ensure_texture(VulkanState &s, unsigned map) {
                         stage.tlut_offset, stage.tlut_format, hash},
                        stage.wrap_s, stage.wrap_t};
   auto it = s.textures.find(key);
-  if (it != s.textures.end()) return {it->second.view, it->second.sampler};
+  if (it != s.textures.end()) {
+    it->second.last_used = s.frames;
+    return {it->second.view, it->second.sampler};
+  }
 
   Image img = hle::decode_texture_image(*runtime::g_ctx_ptr, stage);
   TextureEntry entry;
@@ -1328,7 +1548,38 @@ void append_draw(VulkanState &s, const GXCommand &c,
                  const VulkanState::DrawState &st) {
   const auto &v = c.vertices;
   const size_t n = v.size();
-  if (n < 3) return;
+  if (n < 3) {
+    static const int slot_small = NWII_DIAG_SLOT("vk.small_prim", diag::Kind::Info);
+    diag::bump(slot_small);
+    return;
+  }
+  uint32_t emit_verts = 0;
+  switch (c.prim_type) {
+  case 0x80: emit_verts = static_cast<uint32_t>((n / 4) * 6); break;
+  case 0x90: emit_verts = static_cast<uint32_t>((n / 3) * 3); break;
+  case 0x98:
+  case 0xA0: emit_verts = static_cast<uint32_t>((n - 2) * 3); break;
+  default:
+    // Primitive types this expansion does not cover are reported once by kind
+    // rather than dropped silently; an unexpanded draw is a missing picture,
+    // and a silent one reads as a rendering bug elsewhere.
+    {
+      static bool seen[256] = {false};
+      if (!seen[c.prim_type]) {
+        seen[c.prim_type] = true;
+        std::printf("[VK] primitive 0x%02x not expanded (%zu verts); draw skipped\n",
+                    (unsigned)c.prim_type, n);
+      }
+    }
+    return;
+  }
+  if (emit_verts == 0) return;
+  auto &slot = active_slot(s);
+  if ((VkDeviceSize)(s.vb_used + emit_verts) * sizeof(VkVertex) > slot.vb_capacity) {
+    static const int slot_vb = NWII_DIAG_SLOT("vk.vb_overflow", diag::Kind::Warn);
+    diag::bump(slot_vb);
+    return;
+  }
   const uint32_t first = s.vb_used;
   switch (c.prim_type) {
   case 0x80:
@@ -1338,7 +1589,9 @@ void append_draw(VulkanState &s, const GXCommand &c,
     }
     break;
   case 0x90:
-    for (const auto &vtx : v) append_vertex(s, vtx);
+    for (size_t i = 0; i + 2 < n; i += 3) {
+      append_vertex(s, v[i]); append_vertex(s, v[i + 1]); append_vertex(s, v[i + 2]);
+    }
     break;
   case 0x98:
     for (size_t i = 2; i < n; ++i) {
@@ -1354,19 +1607,6 @@ void append_draw(VulkanState &s, const GXCommand &c,
       append_vertex(s, v[0]); append_vertex(s, v[i]); append_vertex(s, v[i + 1]);
     }
     break;
-  default:
-    // Primitive types this expansion does not cover are reported once by kind
-    // rather than dropped silently; an unexpanded draw is a missing picture,
-    // and a silent one reads as a rendering bug elsewhere.
-    {
-      static bool seen[256] = {false};
-      if (!seen[c.prim_type]) {
-        seen[c.prim_type] = true;
-        std::printf("[VK] primitive 0x%02x not expanded (%zu verts); draw skipped\n",
-                    (unsigned)c.prim_type, n);
-      }
-    }
-    return;
   }
   const uint32_t count = s.vb_used - first;
   if (count) {
@@ -1428,13 +1668,13 @@ void append_draw(VulkanState &s, const GXCommand &c,
     if (matches_last) {
       tev_index = s.tev_used - 1;
     } else {
-      if (s.tev_used >= VulkanState::kMaxTevDraws)
+      if (s.tev_used >= kMaxTevDraws)
         fatal("TEV draw capacity exceeded", VK_ERROR_OUT_OF_POOL_MEMORY);
       tev_index = s.tev_used++;
       s.last_tev = tev_u;
       s.last_tev_lit = lit;
       CopyActiveTevUniform(
-          static_cast<char *>(s.tev_ptr) + tev_index * s.tev_stride, tev_u, lit);
+          static_cast<char *>(slot.tev_ptr) + tev_index * s.tev_stride, tev_u, lit);
     }
     s.draws.push_back({first, count, eff_st, tex_tuple, proj, tev_index,
                        static_cast<uint8_t>(tev_u.num_stages),
@@ -1454,19 +1694,28 @@ bool init_once(VulkanState &s) {
   pci.queueFamilyIndex = s.queue_family;
   check(vkCreateCommandPool(s.device, &pci, nullptr, &s.pool), "command pool");
 
+  VkCommandBuffer cmds[kFramesInFlight]{};
   VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   cai.commandPool = s.pool;
   cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cai.commandBufferCount = 1;
-  check(vkAllocateCommandBuffers(s.device, &cai, &s.cmd), "command buffer");
+  cai.commandBufferCount = kFramesInFlight;
+  check(vkAllocateCommandBuffers(s.device, &cai, cmds), "command buffers");
 
   VkSemaphoreCreateInfo semi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  check(vkCreateSemaphore(s.device, &semi, nullptr, &s.sem_image), "semaphore");
-  check(vkCreateFence(s.device, &fci, nullptr, &s.fence), "fence");
+  fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+  for (uint32_t fi = 0; fi < kFramesInFlight; ++fi) {
+    s.frames_ring[fi].cmd = cmds[fi];
+    check(vkCreateSemaphore(s.device, &semi, nullptr, &s.frames_ring[fi].sem_image),
+          "semaphore");
+    check(vkCreateFence(s.device, &fci, nullptr, &s.frames_ring[fi].fence),
+          "fence");
+  }
 
   if (!create_efb(s)) return false;
   if (!create_pipeline(s)) return false;
+  s.cur_frame = 0;
+  s.slot_ready = true;
   {
     const uint8_t white[4] = {255, 255, 255, 255};
     if (!upload_texture(s, s.white_texture, white, 1, 1, 0, 0)) return false;
@@ -1485,14 +1734,96 @@ bool init_once(VulkanState &s) {
   return true;
 }
 
-VkDescriptorSet get_texture_set(VulkanState &s, const TextureTupleKey &key) {
-  auto it = s.tex_sets.find(key);
-  if (it != s.tex_sets.end()) return it->second;
-  if (s.tex_sets.size() >= 4096)
+void destroy_vulkan(VulkanState &s) {
+  if (!s.device && !s.instance) return;
+  if (s.device) vkDeviceWaitIdle(s.device);
+  destroy_swapchain(s);
+  for (auto &f : s.frames_ring) {
+    for (const auto &r : f.retired) {
+      if (r.sampler) vkDestroySampler(s.device, r.sampler, nullptr);
+      if (r.view) vkDestroyImageView(s.device, r.view, nullptr);
+      if (r.image) vkDestroyImage(s.device, r.image, nullptr);
+    }
+    f.retired.clear();
+    for (const auto &o : f.overflow_uploads) {
+      if (o.buffer) vkDestroyBuffer(s.device, o.buffer, nullptr);
+      if (o.memory) vkFreeMemory(s.device, o.memory, nullptr);
+    }
+    f.overflow_uploads.clear();
+    if (f.staging_ptr && f.staging_memory) vkUnmapMemory(s.device, f.staging_memory);
+    if (f.staging_buffer) vkDestroyBuffer(s.device, f.staging_buffer, nullptr);
+    if (f.staging_memory) vkFreeMemory(s.device, f.staging_memory, nullptr);
+    if (f.tev_ptr && f.tev_memory) vkUnmapMemory(s.device, f.tev_memory);
+    if (f.tev_buffer) vkDestroyBuffer(s.device, f.tev_buffer, nullptr);
+    if (f.tev_memory) vkFreeMemory(s.device, f.tev_memory, nullptr);
+    if (f.vb_ptr && f.vb_memory) vkUnmapMemory(s.device, f.vb_memory);
+    if (f.vb) vkDestroyBuffer(s.device, f.vb, nullptr);
+    if (f.vb_memory) vkFreeMemory(s.device, f.vb_memory, nullptr);
+    if (f.tev_pool) vkDestroyDescriptorPool(s.device, f.tev_pool, nullptr);
+    if (f.fence) vkDestroyFence(s.device, f.fence, nullptr);
+    if (f.sem_image) vkDestroySemaphore(s.device, f.sem_image, nullptr);
+  }
+  for (auto &p : s.pipelines)
+    if (p.second) vkDestroyPipeline(s.device, p.second, nullptr);
+  s.pipelines.clear();
+  for (auto &m : s.vert_modules)
+    if (m) vkDestroyShaderModule(s.device, m, nullptr);
+  for (auto &m : s.frag_modules)
+    if (m) vkDestroyShaderModule(s.device, m, nullptr);
+  if (s.pipeline_layout) vkDestroyPipelineLayout(s.device, s.pipeline_layout, nullptr);
+  if (s.set_layout) vkDestroyDescriptorSetLayout(s.device, s.set_layout, nullptr);
+  if (s.shot_buffer) vkDestroyBuffer(s.device, s.shot_buffer, nullptr);
+  if (s.shot_memory) vkFreeMemory(s.device, s.shot_memory, nullptr);
+  for (auto &row : s.efb_samplers)
+    for (VkSampler &smp : row)
+      if (smp) vkDestroySampler(s.device, smp, nullptr);
+  if (s.white_texture.sampler) vkDestroySampler(s.device, s.white_texture.sampler, nullptr);
+  if (s.white_texture.view) vkDestroyImageView(s.device, s.white_texture.view, nullptr);
+  if (s.white_texture.image) vkDestroyImage(s.device, s.white_texture.image, nullptr);
+  for (auto &item : s.textures) {
+    if (item.second.sampler) vkDestroySampler(s.device, item.second.sampler, nullptr);
+    if (item.second.view) vkDestroyImageView(s.device, item.second.view, nullptr);
+    if (item.second.image) vkDestroyImage(s.device, item.second.image, nullptr);
+  }
+  s.textures.clear();
+  for (auto &efb : s.efb_textures) {
+    auto &t = efb->texture;
+    if (t.sampler) vkDestroySampler(s.device, t.sampler, nullptr);
+    if (t.view) vkDestroyImageView(s.device, t.view, nullptr);
+    if (t.image) vkDestroyImage(s.device, t.image, nullptr);
+    if (t.memory) vkFreeMemory(s.device, t.memory, nullptr);
+  }
+  s.efb_textures.clear();
+  s.efb_by_address.clear();
+  for (auto &slab : s.tex_slabs)
+    if (slab.memory) vkFreeMemory(s.device, slab.memory, nullptr);
+  s.tex_slabs.clear();
+  if (s.efb_framebuffer) vkDestroyFramebuffer(s.device, s.efb_framebuffer, nullptr);
+  if (s.efb_load_pass) vkDestroyRenderPass(s.device, s.efb_load_pass, nullptr);
+  if (s.efb_frame_pass) vkDestroyRenderPass(s.device, s.efb_frame_pass, nullptr);
+  if (s.efb_pass) vkDestroyRenderPass(s.device, s.efb_pass, nullptr);
+  if (s.efb_depth_view) vkDestroyImageView(s.device, s.efb_depth_view, nullptr);
+  if (s.efb_depth) vkDestroyImage(s.device, s.efb_depth, nullptr);
+  if (s.efb_depth_memory) vkFreeMemory(s.device, s.efb_depth_memory, nullptr);
+  if (s.efb_view) vkDestroyImageView(s.device, s.efb_view, nullptr);
+  if (s.efb_image) vkDestroyImage(s.device, s.efb_image, nullptr);
+  if (s.efb_memory) vkFreeMemory(s.device, s.efb_memory, nullptr);
+  if (s.pool) vkDestroyCommandPool(s.device, s.pool, nullptr);
+  if (s.device) vkDestroyDevice(s.device, nullptr);
+  if (s.surface) vkDestroySurfaceKHR(s.instance, s.surface, nullptr);
+  if (s.instance) vkDestroyInstance(s.instance, nullptr);
+  s = VulkanState{};
+}
+
+VkDescriptorSet get_texture_set(VulkanState &s, VulkanState::FrameSlot &slot,
+                                const TextureTupleKey &key) {
+  auto it = slot.tex_sets.find(key);
+  if (it != slot.tex_sets.end()) return it->second;
+  if (slot.tex_sets.size() >= 4096)
     fatal("TEV descriptor set capacity exceeded", VK_ERROR_OUT_OF_POOL_MEMORY);
   VkDescriptorSet set = VK_NULL_HANDLE;
   VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  alloc.descriptorPool = s.tev_pool;
+  alloc.descriptorPool = slot.tev_pool;
   alloc.descriptorSetCount = 1;
   alloc.pSetLayouts = &s.set_layout;
   check(vkAllocateDescriptorSets(s.device, &alloc, &set), "TEV texture set");
@@ -1502,7 +1833,7 @@ VkDescriptorSet get_texture_set(VulkanState &s, const TextureTupleKey &key) {
     images[i].imageView = key.views[i];
     images[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   }
-  VkDescriptorBufferInfo buffer{s.tev_buffer, 0, sizeof(VulkanTevUniform)};
+  VkDescriptorBufferInfo buffer{slot.tev_buffer, 0, sizeof(VulkanTevUniform)};
   VkWriteDescriptorSet writes[2]{};
   writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
   writes[0].dstSet = set;
@@ -1517,18 +1848,19 @@ VkDescriptorSet get_texture_set(VulkanState &s, const TextureTupleKey &key) {
   writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
   writes[1].pBufferInfo = &buffer;
   vkUpdateDescriptorSets(s.device, 2, writes, 0, nullptr);
-  s.tex_sets.emplace(key, set);
+  slot.tex_sets.emplace(key, set);
   return set;
 }
 
-void record_present(VulkanState &s, uint32_t image_index) {
-  VkCommandBuffer cmd = s.cmd;
+void record_present(VulkanState &s, VulkanState::FrameSlot &slot,
+                    uint32_t image_index) {
+  VkCommandBuffer cmd = slot.cmd;
   check(vkResetCommandBuffer(cmd, 0), "reset cmdbuf");
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   check(vkBeginCommandBuffer(cmd, &bi), "begin cmdbuf");
 
-  for (const auto &u : s.uploads) {
+  for (const auto &u : slot.uploads) {
     image_barrier(cmd, u.image, VK_IMAGE_ASPECT_COLOR_BIT,
                   VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
@@ -1536,6 +1868,7 @@ void record_present(VulkanState &s, uint32_t image_index) {
                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                   VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy region{};
+    region.bufferOffset = u.offset;
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {u.width, u.height, 1};
     vkCmdCopyBufferToImage(cmd, u.buffer, u.image,
@@ -1616,7 +1949,7 @@ void record_present(VulkanState &s, uint32_t image_index) {
       vkCmdSetViewport(cmd, 0, 1, &viewport);
       vkCmdSetScissor(cmd, 0, 1, &scissor);
       VkDeviceSize offset = 0;
-      vkCmdBindVertexBuffers(cmd, 0, 1, &s.vb, &offset);
+      vkCmdBindVertexBuffers(cmd, 0, 1, &slot.vb, &offset);
       VkPipeline bound_pipe = VK_NULL_HANDLE;
       std::array<float, 16> bound_proj{};
       bool have_proj = false;
@@ -1636,7 +1969,7 @@ void record_present(VulkanState &s, uint32_t image_index) {
           bound_proj = d.projection;
           have_proj = true;
         }
-        VkDescriptorSet draw_set = get_texture_set(s, d.textures);
+        VkDescriptorSet draw_set = get_texture_set(s, slot, d.textures);
         const uint32_t dyn_offset =
             static_cast<uint32_t>(d.tev_index * s.tev_stride);
         if (draw_set != bound_set || dyn_offset != bound_dyn_offset) {
@@ -1867,6 +2200,8 @@ VkPipeline get_pipeline(VulkanState &s, const VulkanState::DrawState &st) {
 
 class RendererVulkan final : public IRenderer {
 public:
+  ~RendererVulkan() override { destroy_vulkan(g_vk); }
+
   void Initialize(void *window) override {
     if (window) g_vk.window = static_cast<SDL_Window *>(window);
     // Objects are created on the first Render/Present, once the window exists.
@@ -1875,9 +2210,14 @@ public:
   void Render(const std::vector<GXCommand> &commands) override {
     VulkanState &s = g_vk;
     if (!init_once(s)) return;
-    // If swapchain acquisition failed, the previous frame was never submitted.
-    // Carry its pending clear forward rather than losing it when replacing the
-    // deferred draw list with a newer guest frame.
+    ensure_slot_ready(s);
+    auto &slot = active_slot(s);
+    s.commands_seen += commands.size();
+    // Preserve pending unsubmitted draws/copies if swapchain acquisition or a
+    // minimized window deferred Present() and the guest emitted an empty tick.
+    const bool preserve_pending = s.frame_pending && commands.empty();
+    if (preserve_pending) return;
+
     const bool carry_clear = s.frame_pending && s.frame_clear_color;
     s.frame_pending = true;
     const bool new_clear = g_state.pe_clear_pending;
@@ -1888,7 +2228,6 @@ public:
       GX_GetClearColor(frame_color);
       for (int i = 0; i < 4; ++i) s.frame_clear[i] = frame_color[i] / 255.f;
     }
-    s.commands_seen += commands.size();
     s.vb_used = 0;
     s.draws.clear();
     s.tev_used = 0;
@@ -1900,40 +2239,49 @@ public:
       else ++it;
     }
     s.efb_copies.clear();
-    // A size change replaces the address mapping but an earlier draw in the
-    // same frame may still reference the old image. Retire it only here,
-    // after Present waited for the previous submission and draws were dropped.
+    // Queue retired EFB textures and LRU-evicted CPU textures onto the active
+    // frame slot so they are destroyed only after its submission fence signals.
     auto retired = std::remove_if(s.efb_textures.begin(), s.efb_textures.end(),
         [&](const std::unique_ptr<EfbTexture> &entry) {
           for (const auto &mapped : s.efb_by_address)
             if (mapped.second == entry.get()) return false;
           auto &t = entry->texture;
-          vkDestroySampler(s.device, t.sampler, nullptr);
-          vkDestroyImageView(s.device, t.view, nullptr);
-          vkDestroyImage(s.device, t.image, nullptr);
-          vkFreeMemory(s.device, t.memory, nullptr);
+          slot.retired.push_back({t.image, t.view, t.sampler, {}, t.memory});
           return true;
         });
     const bool efb_retired = retired != s.efb_textures.end();
     s.efb_textures.erase(retired, s.efb_textures.end());
-    // Previous submissions completed before Present returned. Keep uploads
-    // alive if acquisition failed before they could be submitted, and evict
-    // only after dropping the prior frame's draw references.
-    bool cache_cleared = false;
-    if (s.textures.size() > 512 && s.uploads.empty()) {
-      for (auto &item : s.textures) {
-        auto &texture = item.second;
-        vkDestroySampler(s.device, texture.sampler, nullptr);
-        vkDestroyImageView(s.device, texture.view, nullptr);
-        vkDestroyImage(s.device, texture.image, nullptr);
-        vkFreeMemory(s.device, texture.memory, nullptr);
+
+    bool evicted = false;
+    if (s.textures.size() > kMaxCachedTextures) {
+      std::vector<std::pair<uint64_t, VulkanTextureKey>> lru;
+      lru.reserve(s.textures.size());
+      for (const auto &item : s.textures) {
+        if (item.second.last_used < s.frames)
+          lru.emplace_back(item.second.last_used, item.first);
       }
-      s.textures.clear();
-      cache_cleared = true;
+      const size_t excess = s.textures.size() > kTargetCachedTextures
+          ? s.textures.size() - kTargetCachedTextures
+          : 0;
+      const size_t drop = std::min(excess, lru.size());
+      if (drop > 0) {
+        std::partial_sort(
+            lru.begin(), lru.begin() + (ptrdiff_t)drop, lru.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (size_t i = 0; i < drop; ++i) {
+          auto it = s.textures.find(lru[i].second);
+          if (it != s.textures.end()) {
+            const auto &tex = it->second;
+            slot.retired.push_back(
+                {tex.image, tex.view, tex.sampler, tex.alloc, tex.memory});
+            s.textures.erase(it);
+            evicted = true;
+          }
+        }
+      }
     }
-    if (efb_retired || cache_cleared || s.tex_sets.size() >= 2048) {
-      check(vkResetDescriptorPool(s.device, s.tev_pool, 0), "TEV pool reset");
-      s.tex_sets.clear();
+    if (efb_retired || evicted) {
+      for (auto &f : s.frames_ring) f.reset_pool = true;
     }
     for (const auto &c : commands) {
       if (c.type == GXCommandType::BPRegister) {
@@ -1951,9 +2299,10 @@ public:
             s.efb_copies.push_back({s.draws.size(), target, x,
                 kEfbHeight - y - h, w, h, (c.val & 0x800) != 0,
                 {cc[0]/255.f, cc[1]/255.f, cc[2]/255.f, cc[3]/255.f}});
-            static const int slot = NWII_DIAG_SLOT("vk.efb_copy", diag::Kind::Info);
-            diag::bump(slot);
-            if (std::getenv("NWII_VK_EFBCOPY")) {
+            static const int slot_efb = NWII_DIAG_SLOT("vk.efb_copy", diag::Kind::Info);
+            diag::bump(slot_efb);
+            static const bool log_efb_copy = std::getenv("NWII_VK_EFBCOPY") != nullptr;
+            if (log_efb_copy) {
               static unsigned logged = 0;
               if (logged++ < 40)
                 std::fprintf(stderr, "[VKEFB] frame=%llu before=%zu dst=%08x src=%u,%u %ux%u clear=%d\n",
@@ -1962,8 +2311,8 @@ public:
             }
             if (c.val & 0x800) g_state.pe_clear_pending = false;
           } else if (dest && w && h) {
-            static const int slot = NWII_DIAG_SLOT("vk.efb_copy_out_of_bounds", diag::Kind::Warn);
-            diag::bump(slot);
+            static const int slot_oob = NWII_DIAG_SLOT("vk.efb_copy_out_of_bounds", diag::Kind::Warn);
+            diag::bump(slot_oob);
           }
         }
       } else if (c.type == GXCommandType::XFRegister) {
@@ -2001,26 +2350,36 @@ public:
   void Present() override {
     VulkanState &s = g_vk;
     if (!init_once(s)) return;
+    ensure_slot_ready(s);
+    auto &slot = active_slot(s);
+
+    if (!s.swapchain) {
+      if (!create_swapchain(s)) fatal("swapchain", VK_ERROR_SURFACE_LOST_KHR);
+      if (!s.swapchain) return; // minimized (0x0)
+    }
 
     uint32_t index = 0;
     VkResult r = vkAcquireNextImageKHR(s.device, s.swapchain, 1000000000ull,
-                                       s.sem_image, VK_NULL_HANDLE, &index);
+                                       slot.sem_image, VK_NULL_HANDLE, &index);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
       vkDeviceWaitIdle(s.device);
       destroy_swapchain(s);
-      if (!create_swapchain(s)) std::exit(1);
-      return;
+      if (!create_swapchain(s)) fatal("swapchain", VK_ERROR_SURFACE_LOST_KHR);
+      if (!s.swapchain) return;
+      r = vkAcquireNextImageKHR(s.device, s.swapchain, 1000000000ull,
+                                slot.sem_image, VK_NULL_HANDLE, &index);
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
       std::cerr << "[VK] acquire failed (" << (int)r << ")" << std::endl;
       return;
     }
+    const bool suboptimal_acquire = (r == VK_SUBOPTIMAL_KHR);
 
     static const bool prof = std::getenv("NWII_VK_PROF") != nullptr;
     using clock = std::chrono::steady_clock;
     const auto t0 = prof ? clock::now() : clock::time_point{};
 
-    record_present(s, index);
+    record_present(s, slot, index);
 
     const auto t1 = prof ? clock::now() : clock::time_point{};
 
@@ -2028,24 +2387,32 @@ public:
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.waitSemaphoreCount = 1;
-    si.pWaitSemaphores = &s.sem_image;
+    si.pWaitSemaphores = &slot.sem_image;
     si.pWaitDstStageMask = &wait;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &s.cmd;
+    si.pCommandBuffers = &slot.cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &s.sem_draw[index];
-    check(vkQueueSubmit(s.queue, 1, &si, s.fence), "queue submit");
-    // Mapped buffers and upload resources cannot be reused until completion.
-    check(vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, 5000000000ull),
-          "submit fence wait");
-    check(vkResetFences(s.device, 1, &s.fence), "submit fence reset");
+    check(vkResetFences(s.device, 1, &slot.fence), "submit fence reset");
+    check(vkQueueSubmit(s.queue, 1, &si, slot.fence), "queue submit");
+    if (s.shot_pending) {
+      check(vkWaitForFences(s.device, 1, &slot.fence, VK_TRUE, 5000000000ull),
+            "shot fence wait");
+      void *mapped = nullptr;
+      if (vkMapMemory(s.device, s.shot_memory, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+          VK_SUCCESS) {
+        std::string path = std::string(shot_config().prefix) + "_" +
+                           std::to_string(s.shot_index) + ".bmp";
+        write_bmp(path.c_str(), static_cast<const uint8_t *>(mapped), kEfbWidth,
+                  kEfbHeight, s.format);
+        vkUnmapMemory(s.device, s.shot_memory);
+      }
+      s.shot_pending = false;
+    }
     if (prof) {
-      const auto t2 = clock::now();
       const double rec_ms =
           std::chrono::duration<double, std::milli>(t1 - t0).count();
-      const double gpu_ms =
-          std::chrono::duration<double, std::milli>(t2 - t1).count();
-      if ((g_stat_frames % 30) == 0 || gpu_ms > 20.0) {
+      if ((g_stat_frames % 30) == 0 || s.last_wait_ms > 20.0) {
         size_t st1 = 0, st2 = 0, st34 = 0, st5p = 0;
         size_t no_at = 0, unlit = 0, fast_alg = 0, gen_no_at = 0, fallback = 0;
         for (const auto &d : s.draws) {
@@ -2065,33 +2432,19 @@ public:
         std::fprintf(
             stderr,
             "[VKPROF] gframe=%llu draws=%zu verts=%u tevu=%u copies=%zu "
-            "pipes=%zu | st=%zu/%zu/%zu/%zu noAT=%zu unlit=%zu "
-            "frag(alg/noat/full)=%zu/%zu/%zu | rec=%.2fms gpu=%.2fms\n",
+            "pipes=%zu tex=%zu slabs=%zu | st=%zu/%zu/%zu/%zu noAT=%zu unlit=%zu "
+            "frag(alg/noat/full)=%zu/%zu/%zu | rec=%.2fms wait=%.2fms\n",
             (unsigned long long)g_stat_frames, s.draws.size(), s.vb_used,
             s.tev_used, s.efb_copies.size(), s.pipelines.size(),
+            s.textures.size(), s.tex_slabs.size(),
             st1, st2, st34, st5p, no_at, unlit, fast_alg, gen_no_at, fallback,
-            rec_ms, gpu_ms);
+            rec_ms, s.last_wait_ms);
       }
     }
     s.efb_initialized = true;
     s.frame_pending = false;
-    if (s.shot_pending) {
-      void *mapped = nullptr;
-      if (vkMapMemory(s.device, s.shot_memory, 0, VK_WHOLE_SIZE, 0, &mapped) ==
-          VK_SUCCESS) {
-        std::string path = std::string(shot_config().prefix) + "_" +
-                           std::to_string(s.shot_index) + ".bmp";
-        write_bmp(path.c_str(), static_cast<const uint8_t *>(mapped), kEfbWidth,
-                  kEfbHeight);
-        vkUnmapMemory(s.device, s.shot_memory);
-      }
-      s.shot_pending = false;
-    }
-    for (const auto &u : s.uploads) {
-      vkDestroyBuffer(s.device, u.buffer, nullptr);
-      vkFreeMemory(s.device, u.memory, nullptr);
-    }
-    s.uploads.clear();
+    s.slot_ready = false;
+    s.cur_frame = (s.cur_frame + 1) % kFramesInFlight;
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
@@ -2100,11 +2453,11 @@ public:
     pi.pSwapchains = &s.swapchain;
     pi.pImageIndices = &index;
     r = vkQueuePresentKHR(s.queue, &pi);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+    if (suboptimal_acquire || r == VK_ERROR_OUT_OF_DATE_KHR ||
+        r == VK_SUBOPTIMAL_KHR) {
       vkDeviceWaitIdle(s.device);
       destroy_swapchain(s);
       create_swapchain(s);
-      return;
     }
     ++s.frames;
   }

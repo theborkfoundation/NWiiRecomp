@@ -46,6 +46,11 @@ void GX_Present() {
     if (g_renderer) g_renderer->Present();
 }
 
+void GX_Shutdown() {
+    g_renderer.reset();
+    g_window = nullptr;
+}
+
 namespace nwii::runtime {
     extern MMU* g_mmu;
 }

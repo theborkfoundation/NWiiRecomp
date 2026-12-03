@@ -330,9 +330,87 @@ int main() {
   }
   SDL_FreeSurface(image); std::remove(cpu_path.c_str());
 
+  // F-0014: lit draw with zero normal & zero light distance must not produce NaN.
+  // With specular/spot light 0 active (lightmask=1, attnfunc=3) and zero
+  // lightDistAtt denominator, ambient red still renders red cleanly.
+  g_stat_frames = 15;
+  renderer->Render({
+      bp(0x00, 1), bp(0x28, 1u << 6),
+      bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 10u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      xf(0x0603, 0xffffffff), xf(0x0607, 0), xf(0x0608, 0), xf(0x0609, 0),
+      xf(0x100a, 0xff0000ff), xf(0x100c, 0xffffffff),
+      xf(0x100e, 0x2u | (1u<<2) | (3u<<9)), xf(0x1010, 0),
+      quad(-1, 1, 0, 1, false),
+  });
+  renderer->Present();
+  const std::string nan_path = prefix + "_15.bmp";
+  image = SDL_LoadBMP(nan_path.c_str());
+  if (!image) { std::fprintf(stderr, "NaN-guard capture: %s\n", SDL_GetError()); return 1; }
+  const auto lit_px = sample(320, 240);
+  if (!(lit_px[0] > 200 && lit_px[1] < 40 && lit_px[2] < 40)) {
+    std::fprintf(stderr, "NaN-guard mismatch: %u,%u,%u\n",
+        lit_px[0], lit_px[1], lit_px[2]);
+    ok = false;
+  }
+  SDL_FreeSurface(image); std::remove(nan_path.c_str());
+
+  // F-0011 + F-0012: exceed kMaxCachedTextures (512) across frames using the
+  // pooled staging/device allocators, triggering LRU eviction cleanly.
+  constexpr uint32_t pool_base = 0x50000u;
+  std::vector<GXCommand> batch_cmds;
+  batch_cmds.push_back(xf(0x100e, 0));
+  batch_cmds.push_back(xf(0x1010, 0));
+  batch_cmds.push_back(xf(0x100c, 0xffffffff));
+  batch_cmds.push_back(bp(0x00, 1));
+  batch_cmds.push_back(bp(0x28, 1u << 6));
+  batch_cmds.push_back(bp(0xc0, (15u<<12) | (8u<<8) | (10u<<4) | 15u | (1u<<19)));
+  batch_cmds.push_back(bp(0xc1, (7u<<13) | (4u<<10) | (5u<<7) | (7u<<4) | (1u<<19)));
+  batch_cmds.push_back(bp(0x88, 3 | (3u<<10) | (6u<<20)));
+  for (uint32_t t = 0; t < 270; ++t) {
+    const uint32_t addr = pool_base + t * 64u;
+    for (uint32_t i = 0; i < 16; ++i) {
+      ctx->mmu.write16(addr + i * 2, 0xFFFFu);
+      ctx->mmu.write16(addr + 32 + i * 2, 0x0000u);
+    }
+    batch_cmds.push_back(bp(0x94, addr >> 5));
+    batch_cmds.push_back(quad(-1, 1, 0, 1, true));
+  }
+  g_stat_frames = 16;
+  renderer->Render(batch_cmds);
+  renderer->Present();
+  std::vector<GXCommand> batch_cmds2;
+  for (uint32_t t = 270; t < 530; ++t) {
+    const uint32_t addr = pool_base + t * 64u;
+    for (uint32_t i = 0; i < 16; ++i) {
+      ctx->mmu.write16(addr + i * 2, 0xFF00u);
+      ctx->mmu.write16(addr + 32 + i * 2, 0x00FFu);
+    }
+    batch_cmds2.push_back(bp(0x94, addr >> 5));
+    batch_cmds2.push_back(quad(-1, 1, 0, 1, true));
+  }
+  g_stat_frames = 17;
+  renderer->Render(batch_cmds2);
+  renderer->Present();
+  g_stat_frames = 18;
+  renderer->Render({});
+  renderer->Present();
+  const std::string lru_path = prefix + "_18.bmp";
+  image = SDL_LoadBMP(lru_path.c_str());
+  if (!image) { std::fprintf(stderr, "LRU capture: %s\n", SDL_GetError()); return 1; }
+  const auto lru_px = sample(320, 240);
+  if (!(lru_px[2] > 200 && lru_px[0] < 40 && lru_px[1] < 40)) {
+    std::fprintf(stderr, "LRU pool mismatch: %u,%u,%u\n",
+        lru_px[0], lru_px[1], lru_px[2]);
+    ok = false;
+  }
+  SDL_FreeSurface(image); std::remove(lru_path.c_str());
+
   std::remove((prefix+"_1.bmp").c_str());
   std::remove((prefix+"_2.bmp").c_str());
   std::remove((prefix+"_4.bmp").c_str());
-  // The renderer owns process-lifetime Vulkan resources in the current backend.
+  std::remove((prefix+"_16.bmp").c_str());
+  std::remove((prefix+"_17.bmp").c_str());
+  // ~RendererVulkan() tears down all Vulkan resources cleanly before exit.
   return ok ? 0 : 1;
 }

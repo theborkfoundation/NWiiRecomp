@@ -1576,6 +1576,8 @@ int main(int argc, char **argv) {
     if (!headless) {
       if (audio_dev > 0) SDL_CloseAudioDevice(audio_dev);
       if (gl_ctx) SDL_GL_DeleteContext(gl_ctx);
+      extern void GX_Shutdown();
+      GX_Shutdown();
       SDL_DestroyWindow(window);
       SDL_Quit();
     }
