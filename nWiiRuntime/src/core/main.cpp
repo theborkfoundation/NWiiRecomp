@@ -216,6 +216,9 @@ int main(int argc, char **argv) {
   const bool vulkan_backend =
       nwii::runtime::Config::get().backend ==
       nwii::runtime::Backend::Vulkan;
+  const char *backend_label = vulkan_backend ? "VK"
+                              : gles_requested ? "GLES"
+                                               : "GL";
   // The periodic [STAT] probe reads the EFB back to the CPU (1.2 MB) and
   // scans every pixel; glReadPixels also stalls the pipeline. That is costly on
   // low-end devices, so the probe is opt-in via NWII_STATS=1.
@@ -310,7 +313,7 @@ int main(int argc, char **argv) {
                             SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
                             (vulkan_backend ? SDL_WINDOW_VULKAN
                                             : SDL_WINDOW_OPENGL);
-    window = SDL_CreateWindow("NWiiRecomp", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+    window = SDL_CreateWindow(backend_label, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                               nwii::runtime::Config::get().window_width,
                               nwii::runtime::Config::get().window_height,
                               window_flags);
@@ -1072,8 +1075,9 @@ int main(int argc, char **argv) {
     // The title carries the guest throughput stats only. The debug hotkeys below
     // still toggle their gxdbg flags - those drive the renderer - but they
     // report to the console rather than tagging the window.
-    static char s_title[96] = "NWiiRecomp";
-    auto compose_title = [&window]() { SDL_SetWindowTitle(window, s_title); };
+    char s_title[96];
+    std::snprintf(s_title, sizeof(s_title), "%s", backend_label);
+    auto compose_title = [&window, &s_title]() { SDL_SetWindowTitle(window, s_title); };
     std::cout << "[GXDBG] hotkeys: Ctrl+5..9,0 = alpha test / alpha view / no tex "
                  "/ no blend / skip blended / only blended (F5..F10 too)"
               << std::endl;
@@ -1545,8 +1549,8 @@ int main(int argc, char **argv) {
           int pct = (int)(100.0 * fps_guest / 59.94 + 0.5);
           if (pct > 100) pct = 100;
           std::snprintf(s_title, sizeof(s_title),
-                        "NWiiRecomp  guest %.1f/60 fps (%d%%)  %.0f MIPS",
-                        fps_guest, pct, mips);
+                        "%s  guest %.1f/60 fps (%d%%)  %.0f MIPS",
+                        backend_label, fps_guest, pct, mips);
           compose_title();
           title_t0 = now;
         }
