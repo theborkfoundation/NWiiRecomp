@@ -40,8 +40,6 @@ static GXCommand quad(float x0, float x1, float u0, float u1, bool textured) {
 int main() {
   std::string prefix = "/tmp/nwii-vk-efb-test-" + std::to_string(getpid());
   setenv("NWII_SCREENSHOT", prefix.c_str(), 1); setenv("NWII_SHOT_EVERY", "1", 1);
-  if (std::getenv("NWII_EFB_TEST_TEV")) setenv("NWII_VK_TEV_EXPERIMENT", "1", 1);
-  else unsetenv("NWII_VK_TEV_EXPERIMENT");
   if (SDL_Init(SDL_INIT_VIDEO) != 0) { std::fprintf(stderr, "%s\n", SDL_GetError()); return 1; }
   SDL_Window *w = SDL_CreateWindow("Vulkan EFB test", SDL_WINDOWPOS_UNDEFINED,
       SDL_WINDOWPOS_UNDEFINED, 640, 480, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
@@ -120,6 +118,23 @@ int main() {
     ok=false;
   }
   SDL_FreeSurface(image); std::remove(sub_path.c_str());
+  // The standard Vulkan shader must honor TEV state: output constant white
+  // even though the quad's raster color is red. A texture-times-color
+  // fallback would incorrectly produce red here.
+  g_stat_frames=7;
+  renderer->Render({bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 12u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (4u<<4) | (1u<<19)),
+      quad(-1,1,0,1,false)});
+  renderer->Present();
+  const std::string tev_path=prefix+"_7.bmp";
+  image=SDL_LoadBMP(tev_path.c_str());
+  if (!image) { std::fprintf(stderr, "TEV capture: %s\n", SDL_GetError()); return 1; }
+  const auto tev=sample(320,240);
+  if (!(tev[0]>200 && tev[1]>200 && tev[2]>200)) {
+    std::fprintf(stderr, "TEV output mismatch: %u,%u,%u\n", tev[0],tev[1],tev[2]);
+    ok=false;
+  }
+  SDL_FreeSurface(image); std::remove(tev_path.c_str());
   std::remove((prefix+"_1.bmp").c_str());
   std::remove((prefix+"_2.bmp").c_str());
   std::remove((prefix+"_4.bmp").c_str());

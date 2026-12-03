@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the experimental TEV shader and embed its Vulkan 1.0 SPIR-V."""
+"""Compile the TEV shader and embed its Vulkan 1.0 SPIR-V."""
 import struct
 import subprocess
 import tempfile

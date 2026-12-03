@@ -117,7 +117,6 @@ struct VulkanState {
   VkDeviceMemory tev_memory = VK_NULL_HANDLE;
   void *tev_ptr = nullptr;
   VkDeviceSize tev_stride = 0;
-  bool experimental_tev = false;
   VkDescriptorSet desc_set = VK_NULL_HANDLE;
   VkDescriptorSet white_set = VK_NULL_HANDLE;
   TextureEntry white_texture;
@@ -748,16 +747,14 @@ VkFormat pick_depth_format(VulkanState &s) {
 VkPipeline get_pipeline(VulkanState &s, const VulkanState::DrawState &st);
 
 bool create_pipeline(VulkanState &s) {
-  s.experimental_tev = std::getenv("NWII_VK_TEV_EXPERIMENT") != nullptr;
   VkShaderModuleCreateInfo vci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
   vci.codeSize = sizeof(vk_shaders::kTriangleVert);
   vci.pCode = vk_shaders::kTriangleVert;
   VkShaderModule vert;
   check(vkCreateShaderModule(s.device, &vci, nullptr, &vert), "vertex module");
   VkShaderModuleCreateInfo fci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-  fci.codeSize = s.experimental_tev ? sizeof(vk_shaders::kTevFrag)
-                                    : sizeof(vk_shaders::kTriangleFrag);
-  fci.pCode = s.experimental_tev ? vk_shaders::kTevFrag : vk_shaders::kTriangleFrag;
+  fci.codeSize = sizeof(vk_shaders::kTevFrag);
+  fci.pCode = vk_shaders::kTevFrag;
   VkShaderModule frag;
   check(vkCreateShaderModule(s.device, &fci, nullptr, &frag), "fragment module");
 
@@ -768,14 +765,14 @@ bool create_pipeline(VulkanState &s) {
   bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
   bindings[1].binding = 1;
   bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-  bindings[1].descriptorCount = s.experimental_tev ? 8 : 1;
+  bindings[1].descriptorCount = 8;
   bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
   bindings[2].binding = 2;
   bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
   bindings[2].descriptorCount = 1;
   bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
   VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  dsl.bindingCount = s.experimental_tev ? 3 : 2;
+  dsl.bindingCount = 3;
   dsl.pBindings = bindings;
   check(vkCreateDescriptorSetLayout(s.device, &dsl, nullptr, &s.set_layout),
         "descriptor set layout");
@@ -790,8 +787,8 @@ bool create_pipeline(VulkanState &s) {
         "pipeline layout");
 
   VkDescriptorPoolSize ps[2] = {
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, s.experimental_tev ? 8194u : 4097u},
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, s.experimental_tev ? 32776u : 4097u}};
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8194},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32776}};
   VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
   pci.maxSets = 4097;
@@ -805,7 +802,7 @@ bool create_pipeline(VulkanState &s) {
   dai.pSetLayouts = &s.set_layout;
   check(vkAllocateDescriptorSets(s.device, &dai, &s.desc_set), "descriptor set");
 
-  if (s.experimental_tev) {
+  {
     constexpr uint32_t max_draws = 16384;
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * max_draws},
@@ -834,7 +831,6 @@ bool create_pipeline(VulkanState &s) {
     check(vkAllocateMemory(s.device, &mem, nullptr, &s.tev_memory), "TEV memory");
     check(vkBindBufferMemory(s.device, s.tev_buffer, s.tev_memory, 0), "TEV bind");
     check(vkMapMemory(s.device, s.tev_memory, 0, VK_WHOLE_SIZE, 0, &s.tev_ptr), "TEV map");
-    std::cout << "[VK] experimental TEV enabled (incomplete texture/state support)" << std::endl;
   }
 
   VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -1218,18 +1214,16 @@ void append_draw(VulkanState &s, const GXCommand &c,
     }
     VulkanState::DrawRange draw{first, count, st, ensure_texture(s, c), {}, {}};
     draw.projection = VulkanProjection(g_state);
-    if (s.experimental_tev) {
-      draw.tev_textures.fill(s.white_set);
-      draw.tev_textures[0] = draw.tex_set;
-      const unsigned stages = std::clamp<unsigned>(g_state.numTevStages, 1, 16);
-      for (unsigned i = 0; i < stages; ++i) {
-        unsigned map = g_state.tevStages[i].texMap;
-        if (map < draw.tev_textures.size())
-          draw.tev_textures[map] = ensure_texture(s, c, map);
-      }
-      s.tev_draws.push_back(MakeVulkanTevUniform(
-          g_state, Config::get().game_profile.chroma_bias_i8));
+    draw.tev_textures.fill(s.white_set);
+    draw.tev_textures[0] = draw.tex_set;
+    const unsigned stages = std::clamp<unsigned>(g_state.numTevStages, 1, 16);
+    for (unsigned i = 0; i < stages; ++i) {
+      unsigned map = g_state.tevStages[i].texMap;
+      if (map < draw.tev_textures.size())
+        draw.tev_textures[map] = ensure_texture(s, c, map);
     }
+    s.tev_draws.push_back(MakeVulkanTevUniform(
+        g_state, Config::get().game_profile.chroma_bias_i8));
     s.draws.push_back(draw);
   }
 }
@@ -1394,8 +1388,8 @@ void record_present(VulkanState &s, uint32_t image_index) {
                           get_pipeline(s, d.state));
         vkCmdPushConstants(cmd, s.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
                            0, sizeof(float) * 16, d.projection.data());
-        VkDescriptorSet draw_set = d.tex_set;
-        if (s.experimental_tev) {
+        VkDescriptorSet draw_set = VK_NULL_HANDLE;
+        {
           if (draw_index >= 16384)
             fatal("TEV draw capacity exceeded", VK_ERROR_OUT_OF_POOL_MEMORY);
           const VkDeviceSize offset = draw_index * s.tev_stride;
@@ -1694,8 +1688,7 @@ public:
       }
       s.textures.clear();
     }
-    if (s.experimental_tev)
-      check(vkResetDescriptorPool(s.device, s.tev_pool, 0), "TEV pool reset");
+    check(vkResetDescriptorPool(s.device, s.tev_pool, 0), "TEV pool reset");
     for (const auto &c : commands) {
       if (c.type == GXCommandType::BPRegister) {
         // Same register semantics as the GL renderer; only the draws record

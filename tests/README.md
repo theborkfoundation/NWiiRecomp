@@ -41,7 +41,7 @@ and checks its SPIR-V uniform offsets against the host layout. For the EFB
 copy/clear/persistence and bottom-origin source-rectangle test,
 build with `-DNWII_ENABLE_VULKAN=ON -DNWII_BUILD_TESTS=ON` and run
 `cmake --build <build-dir> --target vulkan_efb_test`, then run
-`<build-dir>/tests/vulkan_efb_test` in a Vulkan-capable display session. Repeat
-with `NWII_EFB_TEST_TEV=1` for the experimental TEV path. The test creates a
-hidden SDL window and is not registered in headless CTest. Vulkan validation,
-including synchronization validation, is recommended when available.
+`<build-dir>/tests/vulkan_efb_test` in a Vulkan-capable display session. The
+test creates a hidden SDL window and is not registered in headless CTest.
+Vulkan validation, including synchronization validation, is recommended when
+available.
