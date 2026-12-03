@@ -102,11 +102,51 @@ float sel_alpha(int a, vec4 r0, vec4 r1, vec4 r2, vec4 r3, float ra, float ta,
 }
 
 void main() {
+#if defined(FAST_PATH) && FAST_PATH == 1
+    int chan = tev.color_chan[0].x;
+    vec4 ras = chan == 0 ? v_color : chan == 1 ? v_color1 : vec4(0.0, 0.0, 0.0, 1.0);
+    out_color = clamp(texture(u_tex[0], v_uv) * ras, 0.0, 1.0);
+#elif defined(FAST_PATH) && FAST_PATH == 2
+    int chan = tev.color_chan[0].x;
+    vec4 ras = chan == 0 ? v_color : chan == 1 ? v_color1 : vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 r1 = tev.tevcol[1];
+    out_color = vec4(clamp(mix(ras.rgb, r1.rgb, r1.a), 0.0, 1.0), clamp(ras.a, 0.0, 1.0));
+#elif defined(FAST_PATH) && FAST_PATH == 3
+    vec4 t0 = texture(u_tex[0], v_uv);
+#if S1_MAP == 0
+    vec4 t1 = t0;
+#else
+    vec4 t1 = texture(u_tex[S1_MAP], v_uv);
+#endif
+    int chan = tev.color_chan[0].x;
+    vec4 ras = chan == 0 ? v_color : chan == 1 ? v_color1 : vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 r0 = clamp(t0 * ras, 0.0, 1.0);
+    vec4 r1 = tev.tevcol[1];
+    out_color.rgb = clamp(mix(r0.rgb, r1.rgb, r1.a), 0.0, 1.0);
+    out_color.a = clamp(ras.a * pick(t1, tev.tswz[1].w), 0.0, 1.0);
+#elif defined(FAST_PATH) && FAST_PATH == 4
+    vec4 r1 = tev.tevcol[1];
+    vec4 tex0 = texture(u_tex[4], v_uv) - vec4(0.5);
+    vec4 tex1 = texture(u_tex[3], v_uv) - vec4(0.5);
+    vec4 tex2 = texture(u_tex[0], v_uv);
+    vec4 r0;
+    r0.rgb = r1.rgb + tex0.rgb * tev.kcol[0].rgb;
+    r0.a   = r1.a   - tex0.a   * tev.kalpha[0].x;
+    r0.rgb = (r0.rgb + tex1.rgb * tev.kcol[1].rgb) * 2.0;
+    r0.a   = r0.a   - tex1.a   * tev.kalpha[1].x;
+    r0     = clamp(r0 + tex2, 0.0, 1.0);
+    out_color.rgb = clamp(mix(vec3(r0.a), r0.rgb, tev.kcol[3].rgb), 0.0, 1.0);
+    out_color.a   = clamp(tev.kalpha[3].x * tev.kalpha[3].x, 0.0, 1.0);
+#else
     // The GX TEV registers start from the TEV colour registers, not from zero.
     vec4 r0 = tev.tevcol[0], r1 = tev.tevcol[1];
     vec4 r2 = tev.tevcol[2], r3 = tev.tevcol[3];
 
+#ifdef FIXED_STAGES
+    for (int i = 0; i < FIXED_STAGES; ++i) {
+#else
     for (int i = 0; i < tev.num_stages; ++i) {
+#endif
         ivec4 cs = tev.csel[i];
         ivec4 as = tev.asel[i];
         ivec4 cp = tev.cop[i];
@@ -145,6 +185,8 @@ void main() {
     }
 
     out_color = r0;
+#endif
+#ifndef NO_ALPHA_TEST
     if (tev.alpha_control.w == 0) {
         bool a = alpha_compare(out_color.a, tev.alpha_ref.x, tev.alpha_control.x);
         bool b = alpha_compare(out_color.a, tev.alpha_ref.y, tev.alpha_control.y);
@@ -152,4 +194,5 @@ void main() {
         bool pass = op == 0 ? a && b : op == 1 ? a || b : op == 2 ? a != b : a == b;
         if (!pass) discard;
     }
+#endif
 }

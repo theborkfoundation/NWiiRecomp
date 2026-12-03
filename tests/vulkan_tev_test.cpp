@@ -51,7 +51,8 @@ int main() {
       u.tswz[1][0] == 2 && u.tswz[1][1] == 1 &&
       u.tswz[1][2] == 0 && u.tswz[1][3] == 3 &&
       u.alpha_control[0] == 4 && u.alpha_control[1] == 6 &&
-      u.alpha_control[2] == 1 && std::fabs(u.alpha_ref[0] - 128.f/255) < 1e-6 &&
+      u.alpha_control[2] == 1 && u.alpha_control[3] == 0 &&
+      std::fabs(u.alpha_ref[0] - 128.f/255) < 1e-6 &&
       u.texture_flags[0][0] == 0 && u.texture_flags[1][0] == 1 &&
       std::fabs(u.kcol[1][0] - 1.f) < 1e-6 &&
       std::fabs(u.kcol[1][1] - 128.f/255) < 1e-6 &&
@@ -62,6 +63,17 @@ int main() {
       perspective_projection[15] == 0.f &&
       std::fabs(uv[0] - 1.5f) < 1e-6 && std::fabs(uv[1] - 1.25f) < 1e-6 &&
       std::fabs(uv_after[0] - 2.f) < 1e-6;
+  GXState always{};
+  always.alphaTest.comp0 = 7;
+  always.alphaTest.comp1 = 7;
+  always.alphaTest.logic = 1;
+  ok = ok && VulkanAlphaTestAlwaysPasses(always) &&
+       MakeVulkanTevUniform(always).alpha_control[3] == 1;
+  always.alphaTest.logic = 2;
+  ok = ok && !VulkanAlphaTestAlwaysPasses(always);
+  always.alphaTest.comp1 = 4;
+  always.alphaTest.logic = 1;
+  ok = ok && VulkanAlphaTestAlwaysPasses(always);
   if (!ok) std::fprintf(stderr, "TEV uniform snapshot mismatch\n");
   return ok ? 0 : 1;
 }

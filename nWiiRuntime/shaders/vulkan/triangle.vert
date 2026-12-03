@@ -47,6 +47,7 @@ vec4 dolphin_chan(int chan, vec3 pos, vec3 nrm, vec4 vcol) {
     vec4 lacc = vec4(lit  ? (ambsrc_vtx  ? vcol.rgb : ch.uAmbColor[chan].rgb) : vec3(1.0),
                      alit ? (aambsrc_vtx ? vcol.a   : ch.uAmbColor[chan].a)   : 1.0);
 
+#ifndef FAST_UNLIT
     if (lit) {
         vec3 _normal = normalize(nrm);
         for (int i = 0; i < 8; ++i) {
@@ -82,6 +83,7 @@ vec4 dolphin_chan(int chan, vec3 pos, vec3 nrm, vec4 vcol) {
             lacc.a   += attn * ndl * ch.uLightCol[i].a;
         }
     }
+#endif
     return clamp(mat * clamp(lacc, 0.0, 1.0), 0.0, 1.0);
 }
 

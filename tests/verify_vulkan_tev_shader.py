@@ -17,6 +17,23 @@ with tempfile.TemporaryDirectory(prefix="nwii-tev-test-") as tmp:
                     vertex_shader, "-o", str(spv)], check=True, stdout=subprocess.DEVNULL)
     subprocess.run([validator, "--target-env", "vulkan1.0", str(spv)], check=True)
     vertex_source = subprocess.check_output([disassembler, str(spv)], text=True)
+    for src, defs in [
+        (vertex_shader, ["-DFAST_UNLIT=1"]),
+        (shader, ["-DNO_ALPHA_TEST=1"]),
+        (shader, ["-DNO_ALPHA_TEST=1", "-DFIXED_STAGES=1"]),
+        (shader, ["-DNO_ALPHA_TEST=1", "-DFIXED_STAGES=2"]),
+        (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=1"]),
+        (shader, ["-DFAST_PATH=1"]),
+        (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=2"]),
+        (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=3", "-DS1_MAP=0"]),
+        (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=3", "-DS1_MAP=1"]),
+        (shader, ["-DFAST_PATH=3", "-DS1_MAP=1"]),
+        (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=4"]),
+    ]:
+        vspv = Path(tmp) / "variant.spv"
+        subprocess.run([compiler, "-V", "--target-env", "vulkan1.0", "-Os",
+                        *defs, src, "-o", str(vspv)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([validator, "--target-env", "vulkan1.0", str(vspv)], check=True)
 
 # Corresponds to the fields and static_asserts in vulkan_tev.h, including the
 # per-stage arrays, alpha test and per-stage chroma flags.

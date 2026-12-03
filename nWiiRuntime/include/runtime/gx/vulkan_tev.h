@@ -40,6 +40,17 @@ static_assert(offsetof(VulkanTevUniform, light_col) == 2816);
 static_assert(offsetof(VulkanTevUniform, color_chan) == 3456);
 static_assert(sizeof(VulkanTevUniform) == 3712);
 
+inline bool VulkanAlphaTestAlwaysPasses(const GXState &state) {
+  static const bool no_alpha_test = std::getenv("NWII_NOALPHATEST") != nullptr;
+  if (no_alpha_test) return true;
+  const uint8_t c0 = state.alphaTest.comp0;
+  const uint8_t c1 = state.alphaTest.comp1;
+  const uint8_t logic = state.alphaTest.logic;
+  if (c0 == 7 && c1 == 7 && logic != 2) return true;
+  if (logic == 1 && (c0 == 7 || c1 == 7)) return true;
+  return false;
+}
+
 inline VulkanTevUniform MakeVulkanTevUniform(const GXState &state, bool chroma_bias = false) {
   VulkanTevUniform u{};
   auto unpack = [](uint32_t c, float *out) {
@@ -69,8 +80,7 @@ inline VulkanTevUniform MakeVulkanTevUniform(const GXState &state, bool chroma_b
   u.alpha_control[0] = state.alphaTest.comp0;
   u.alpha_control[1] = state.alphaTest.comp1;
   u.alpha_control[2] = state.alphaTest.logic;
-  static const bool no_alpha_test = std::getenv("NWII_NOALPHATEST") != nullptr;
-  u.alpha_control[3] = no_alpha_test;
+  u.alpha_control[3] = VulkanAlphaTestAlwaysPasses(state) ? 1 : 0;
   u.alpha_ref[0] = state.alphaTest.ref0 / 255.f;
   u.alpha_ref[1] = state.alphaTest.ref1 / 255.f;
   uint32_t max_i8_height = 0;

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <string>
 #include <cstdio>
 #include <cstdlib>
@@ -152,6 +153,25 @@ struct VulkanState {
   VkDeviceSize vb_capacity = 0;
   uint32_t vb_used = 0;
 
+  enum VertVariant : uint8_t {
+    VERT_FULL = 0,
+    VERT_UNLIT = 1,
+    VERT_COUNT = 2,
+  };
+  enum FragVariant : uint8_t {
+    FRAG_FULL = 0,
+    FRAG_FULL_NO_AT = 1,
+    FRAG_ST1_NO_AT = 2,
+    FRAG_ST2_NO_AT = 3,
+    FRAG_FAST1_TEX0_NO_AT = 4,
+    FRAG_FAST1_TEX0_AT = 5,
+    FRAG_FAST1_SOLID_NO_AT = 6,
+    FRAG_FAST2_TINT_MAP0_NO_AT = 7,
+    FRAG_FAST2_TINT_MAP1_NO_AT = 8,
+    FRAG_FAST2_TINT_MAP1_AT = 9,
+    FRAG_FAST4_YUV_NO_AT = 10,
+    FRAG_COUNT = 11,
+  };
   // Draw state is taken from the GX registers at the point each draw appears,
   // the same ordering the GL renderer applies.
   struct DrawState {
@@ -163,13 +183,17 @@ struct VulkanState {
     bool depth_write = true;
     uint8_t depth_func = 7;
     uint8_t cull = 0;
+    uint8_t vert_variant = VERT_FULL;
+    uint8_t frag_variant = FRAG_FULL;
     bool operator==(const DrawState &o) const = default;
     uint64_t key() const {
       uint64_t k = blend | (subtract << 1) | (depth_test << 2) |
                    (depth_write << 3) | ((uint64_t)(src_factor & 7) << 4) |
                    ((uint64_t)(dst_factor & 7) << 7) |
                    ((uint64_t)(depth_func & 7) << 10) |
-                   ((uint64_t)(cull & 3) << 13);
+                   ((uint64_t)(cull & 3) << 13) |
+                   ((uint64_t)(vert_variant & 1) << 15) |
+                   ((uint64_t)(frag_variant & 15) << 16);
       return k;
     }
   };
@@ -196,8 +220,8 @@ struct VulkanState {
   std::vector<VulkanTevUniform> tev_draws;
   std::unordered_map<uint64_t, VkPipeline> pipelines;
 
-  VkShaderModule vert_module = VK_NULL_HANDLE;
-  VkShaderModule frag_module = VK_NULL_HANDLE;
+  VkShaderModule vert_modules[VERT_COUNT]{};
+  VkShaderModule frag_modules[FRAG_COUNT]{};
 
   VkBuffer shot_buffer = VK_NULL_HANDLE;
   VkDeviceMemory shot_memory = VK_NULL_HANDLE;
@@ -763,17 +787,119 @@ VkFormat pick_depth_format(VulkanState &s) {
 
 VkPipeline get_pipeline(VulkanState &s, const VulkanState::DrawState &st);
 
+VkShaderModule create_shader_module(VkDevice device, const uint32_t *code,
+                                    size_t bytes, const char *label) {
+  VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+  ci.codeSize = bytes;
+  ci.pCode = code;
+  VkShaderModule mod = VK_NULL_HANDLE;
+  check(vkCreateShaderModule(device, &ci, nullptr, &mod), label);
+  return mod;
+}
+
+uint8_t select_vert_variant(const VulkanTevUniform &u) {
+  for (int i = 0; i < 4; ++i) {
+    const int32_t ctrl = u.chan_ctrl[i];
+    const bool lit = (ctrl & 2) != 0;
+    const bool has_light = ((ctrl & 0x3C) != 0) || ((ctrl & 0x7800) != 0);
+    if (lit && has_light) return VulkanState::VERT_FULL;
+  }
+  return VulkanState::VERT_UNLIT;
+}
+
+/** Selects the narrowest TEV SPIR-V shader whose algebraic form matches `u`. */
+uint8_t select_frag_variant(const VulkanTevUniform &u) {
+  auto eq4 = [](const int32_t v[4], int a, int b, int c, int d) {
+    return v[0] == a && v[1] == b && v[2] == c && v[3] == d;
+  };
+  auto out_r0 = [&](int i) { return u.regs[i][0] == 0 && u.regs[i][1] == 0; };
+  auto id_swz = [&](int i) {
+    return eq4(u.rswz[i], 0, 1, 2, 3) && eq4(u.tswz[i], 0, 1, 2, 3);
+  };
+  auto std_op = [&](int i) {
+    return eq4(u.cop[i], 0, 0, 0, 1) && eq4(u.aop[i], 0, 0, 0, 1);
+  };
+  const bool no_at = (u.alpha_control[3] != 0);
+
+  if (u.num_stages == 1) {
+    if (u.regs[0][2] == 0 && u.texture_flags[0][0] == 0 && out_r0(0) &&
+        id_swz(0) && std_op(0) && eq4(u.csel[0], 15, 10, 8, 15) &&
+        eq4(u.asel[0], 7, 5, 4, 7)) {
+      return no_at ? VulkanState::FRAG_FAST1_TEX0_NO_AT
+                   : VulkanState::FRAG_FAST1_TEX0_AT;
+    }
+    if (no_at && (u.regs[0][2] < 0 || u.regs[0][2] >= 8) && out_r0(0) &&
+        eq4(u.rswz[0], 0, 1, 2, 3) && std_op(0) &&
+        eq4(u.csel[0], 10, 2, 3, 15) && eq4(u.asel[0], 5, 7, 7, 7)) {
+      return VulkanState::FRAG_FAST1_SOLID_NO_AT;
+    }
+    if (no_at) return VulkanState::FRAG_ST1_NO_AT;
+  } else if (u.num_stages == 2) {
+    const int map1 = u.regs[1][2];
+    if (u.regs[0][2] == 0 && u.texture_flags[0][0] == 0 && out_r0(0) &&
+        id_swz(0) && std_op(0) && eq4(u.csel[0], 15, 10, 8, 15) &&
+        eq4(u.asel[0], 7, 5, 4, 7) && (map1 == 0 || map1 == 1) &&
+        u.texture_flags[1][0] == 0 && out_r0(1) &&
+        eq4(u.rswz[1], 0, 1, 2, 3) && std_op(1) &&
+        eq4(u.csel[1], 0, 2, 3, 15) && eq4(u.asel[1], 7, 5, 4, 7) &&
+        u.color_chan[1][0] == u.color_chan[0][0]) {
+      if (map1 == 0 && no_at) return VulkanState::FRAG_FAST2_TINT_MAP0_NO_AT;
+      if (map1 == 1) {
+        return no_at ? VulkanState::FRAG_FAST2_TINT_MAP1_NO_AT
+                     : VulkanState::FRAG_FAST2_TINT_MAP1_AT;
+      }
+    }
+    if (no_at) return VulkanState::FRAG_ST2_NO_AT;
+  } else if (u.num_stages == 4 && no_at) {
+    if (u.color_chan[0][0] == 7 && u.color_chan[1][0] == 7 &&
+        u.color_chan[2][0] == 7 && u.color_chan[3][0] == 7 &&
+        u.regs[0][2] == 4 && u.texture_flags[0][0] == 1 && out_r0(0) &&
+        id_swz(0) && eq4(u.csel[0], 15, 8, 14, 2) &&
+        eq4(u.asel[0], 7, 4, 6, 1) && eq4(u.cop[0], 0, 0, 0, 0) &&
+        eq4(u.aop[0], 1, 0, 0, 0) && u.regs[1][2] == 3 &&
+        u.texture_flags[1][0] == 1 && out_r0(1) && id_swz(1) &&
+        eq4(u.csel[1], 15, 8, 14, 0) && eq4(u.asel[1], 7, 4, 6, 0) &&
+        eq4(u.cop[1], 0, 0, 1, 0) && eq4(u.aop[1], 1, 0, 0, 0) &&
+        u.regs[2][2] == 0 && u.texture_flags[2][0] == 0 && out_r0(2) &&
+        id_swz(2) && eq4(u.csel[2], 15, 8, 12, 0) &&
+        eq4(u.asel[2], 4, 7, 7, 0) && eq4(u.cop[2], 0, 0, 0, 1) &&
+        eq4(u.aop[2], 0, 0, 0, 1) && (u.regs[3][2] < 0 || u.regs[3][2] >= 8) &&
+        out_r0(3) && eq4(u.rswz[3], 0, 1, 2, 3) &&
+        eq4(u.csel[3], 1, 0, 14, 15) && eq4(u.asel[3], 7, 6, 6, 7) &&
+        eq4(u.cop[3], 0, 0, 0, 1) && eq4(u.aop[3], 0, 0, 0, 1)) {
+      return VulkanState::FRAG_FAST4_YUV_NO_AT;
+    }
+  }
+  return no_at ? VulkanState::FRAG_FULL_NO_AT : VulkanState::FRAG_FULL;
+}
+
 bool create_pipeline(VulkanState &s) {
-  VkShaderModuleCreateInfo vci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-  vci.codeSize = sizeof(vk_shaders::kTriangleVert);
-  vci.pCode = vk_shaders::kTriangleVert;
-  VkShaderModule vert;
-  check(vkCreateShaderModule(s.device, &vci, nullptr, &vert), "vertex module");
-  VkShaderModuleCreateInfo fci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-  fci.codeSize = sizeof(vk_shaders::kTevFrag);
-  fci.pCode = vk_shaders::kTevFrag;
-  VkShaderModule frag;
-  check(vkCreateShaderModule(s.device, &fci, nullptr, &frag), "fragment module");
+  struct ShaderSpec {
+    const uint32_t *code;
+    size_t bytes;
+    const char *label;
+  };
+  const ShaderSpec vert_specs[VulkanState::VERT_COUNT] = {
+      {vk_shaders::kTriangleVert, sizeof(vk_shaders::kTriangleVert), "vertex module"},
+      {vk_shaders::kTriangleUnlitVert, sizeof(vk_shaders::kTriangleUnlitVert), "unlit vertex module"},
+  };
+  const ShaderSpec frag_specs[VulkanState::FRAG_COUNT] = {
+      {vk_shaders::kTevFrag, sizeof(vk_shaders::kTevFrag), "fragment module"},
+      {vk_shaders::kTevNoAtFrag, sizeof(vk_shaders::kTevNoAtFrag), "fragment no-at"},
+      {vk_shaders::kTevSt1NoAtFrag, sizeof(vk_shaders::kTevSt1NoAtFrag), "fragment st1 no-at"},
+      {vk_shaders::kTevSt2NoAtFrag, sizeof(vk_shaders::kTevSt2NoAtFrag), "fragment st2 no-at"},
+      {vk_shaders::kTevFast1Tex0NoAtFrag, sizeof(vk_shaders::kTevFast1Tex0NoAtFrag), "fragment fast1 tex0 no-at"},
+      {vk_shaders::kTevFast1Tex0AtFrag, sizeof(vk_shaders::kTevFast1Tex0AtFrag), "fragment fast1 tex0 at"},
+      {vk_shaders::kTevFast1SolidNoAtFrag, sizeof(vk_shaders::kTevFast1SolidNoAtFrag), "fragment fast1 solid no-at"},
+      {vk_shaders::kTevFast2TintMap0NoAtFrag, sizeof(vk_shaders::kTevFast2TintMap0NoAtFrag), "fragment fast2 map0 no-at"},
+      {vk_shaders::kTevFast2TintMap1NoAtFrag, sizeof(vk_shaders::kTevFast2TintMap1NoAtFrag), "fragment fast2 map1 no-at"},
+      {vk_shaders::kTevFast2TintMap1AtFrag, sizeof(vk_shaders::kTevFast2TintMap1AtFrag), "fragment fast2 map1 at"},
+      {vk_shaders::kTevFast4YuvNoAtFrag, sizeof(vk_shaders::kTevFast4YuvNoAtFrag), "fragment fast4 yuv no-at"},
+  };
+  for (size_t i = 0; i < VulkanState::VERT_COUNT; ++i)
+    s.vert_modules[i] = create_shader_module(s.device, vert_specs[i].code, vert_specs[i].bytes, vert_specs[i].label);
+  for (size_t i = 0; i < VulkanState::FRAG_COUNT; ++i)
+    s.frag_modules[i] = create_shader_module(s.device, frag_specs[i].code, frag_specs[i].bytes, frag_specs[i].label);
 
   VkDescriptorSetLayoutBinding bindings[2]{};
   bindings[0].binding = 1;
@@ -848,9 +974,6 @@ bool create_pipeline(VulkanState &s) {
   check(vkMapMemory(s.device, s.vb_memory, 0, VK_WHOLE_SIZE, 0, &s.vb_ptr),
         "vb map");
   s.vb_capacity = bci.size;
-
-  s.vert_module = vert;
-  s.frag_module = frag;
 
   return true;
 }
@@ -1187,11 +1310,14 @@ void append_draw(VulkanState &s, const GXCommand &c,
     const std::array<float, 16> proj = VulkanProjection(g_state);
     const VulkanTevUniform tev_u = MakeVulkanTevUniform(
         g_state, Config::get().game_profile.chroma_bias_i8);
+    VulkanState::DrawState eff_st = st;
+    eff_st.vert_variant = select_vert_variant(tev_u);
+    eff_st.frag_variant = select_frag_variant(tev_u);
     const bool copy_between = !s.efb_copies.empty() &&
                               s.efb_copies.back().before_draw == s.draws.size();
     if (!copy_between && !s.draws.empty()) {
       auto &prev = s.draws.back();
-      if (prev.first + prev.count == first && prev.state == st &&
+      if (prev.first + prev.count == first && prev.state == eff_st &&
           prev.projection == proj && prev.textures == tex_tuple &&
           std::memcmp(&s.tev_draws[prev.tev_index], &tev_u,
                       sizeof(VulkanTevUniform)) == 0) {
@@ -1206,7 +1332,7 @@ void append_draw(VulkanState &s, const GXCommand &c,
     } else {
       s.tev_draws.push_back(tev_u);
     }
-    s.draws.push_back({first, count, st, tex_tuple, proj, tev_index});
+    s.draws.push_back({first, count, eff_st, tex_tuple, proj, tev_index});
   }
 }
 
@@ -1507,11 +1633,15 @@ VkPipeline get_pipeline(VulkanState &s, const VulkanState::DrawState &st) {
   VkPipelineShaderStageCreateInfo stages[2]{};
   stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-  stages[0].module = s.vert_module;
+  stages[0].module = s.vert_modules[st.vert_variant < VulkanState::VERT_COUNT
+                                        ? st.vert_variant
+                                        : VulkanState::VERT_FULL];
   stages[0].pName = "main";
   stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-  stages[1].module = s.frag_module;
+  stages[1].module = s.frag_modules[st.frag_variant < VulkanState::FRAG_COUNT
+                                        ? st.frag_variant
+                                        : VulkanState::FRAG_FULL];
   stages[1].pName = "main";
 
   VkVertexInputBindingDescription vbd{0, sizeof(VkVertex),
@@ -1782,7 +1912,13 @@ public:
       return;
     }
 
+    static const bool prof = std::getenv("NWII_VK_PROF") != nullptr;
+    using clock = std::chrono::steady_clock;
+    const auto t0 = prof ? clock::now() : clock::time_point{};
+
     record_present(s, index);
+
+    const auto t1 = prof ? clock::now() : clock::time_point{};
 
     // The acquired swapchain image is first used by transfer operations.
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -1799,6 +1935,41 @@ public:
     check(vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, 5000000000ull),
           "submit fence wait");
     check(vkResetFences(s.device, 1, &s.fence), "submit fence reset");
+    if (prof) {
+      const auto t2 = clock::now();
+      const double rec_ms =
+          std::chrono::duration<double, std::milli>(t1 - t0).count();
+      const double gpu_ms =
+          std::chrono::duration<double, std::milli>(t2 - t1).count();
+      if ((g_stat_frames % 30) == 0 || gpu_ms > 20.0) {
+        size_t st1 = 0, st2 = 0, st34 = 0, st5p = 0;
+        size_t no_at = 0, unlit = 0, fast_alg = 0, gen_no_at = 0, fallback = 0;
+        for (const auto &d : s.draws) {
+          const auto &u = s.tev_draws[d.tev_index];
+          if (u.num_stages == 1) ++st1;
+          else if (u.num_stages == 2) ++st2;
+          else if (u.num_stages <= 4) ++st34;
+          else ++st5p;
+          if (u.alpha_control[3] != 0) ++no_at;
+          if (d.state.vert_variant == VulkanState::VERT_UNLIT) ++unlit;
+          if (d.state.frag_variant >= VulkanState::FRAG_FAST1_TEX0_NO_AT)
+            ++fast_alg;
+          else if (d.state.frag_variant >= VulkanState::FRAG_FULL_NO_AT)
+            ++gen_no_at;
+          else
+            ++fallback;
+        }
+        std::fprintf(
+            stderr,
+            "[VKPROF] gframe=%llu draws=%zu verts=%u tevu=%zu copies=%zu "
+            "pipes=%zu | st=%zu/%zu/%zu/%zu noAT=%zu unlit=%zu "
+            "frag(alg/noat/full)=%zu/%zu/%zu | rec=%.2fms gpu=%.2fms\n",
+            (unsigned long long)g_stat_frames, s.draws.size(), s.vb_used,
+            s.tev_draws.size(), s.efb_copies.size(), s.pipelines.size(),
+            st1, st2, st34, st5p, no_at, unlit, fast_alg, gen_no_at, fallback,
+            rec_ms, gpu_ms);
+      }
+    }
     s.efb_initialized = true;
     s.frame_pending = false;
     if (s.shot_pending) {
