@@ -862,7 +862,7 @@ void FifoParser::DecodeDraw(GXCommand& c) {
         std::getenv("NWII_NOCOLORIDX") != nullptr &&
         (size_t)r.count * 2 == buf_size;
     for (uint32_t i = 0; i < r.count; i++) {
-        VertexData vtx;
+        VertexData vtx{};
         const size_t vstart = off;
         vtx.posMtxIdx = r.defPosMtxIdx;
         for (int t = 0; t < 8; t++)
@@ -926,17 +926,16 @@ void FifoParser::DecodeDraw(GXCommand& c) {
         }
         if (!skip_clr_idx)
             off += AttrBytes(r.vat.clrMask[1], r.vat.clrType[1], 1, true);
-        if (r.vat.texMask[0] != VtxAttrMask::None) {
-            vtx.has_tex[0] = true;
-            if (!ReadVectorAttr(buf, off, buf_size, r.vat.texMask[0],
-                                r.vat.texType[0], r.vat.texShift[0],
-                                r.arrayBase[4], r.arrayStride[4],
-                                r.vat.texElements[0] ? 2 : 1, vtx.tex[0]))
-                return;
+        for (int t = 0; t < 8; t++) {
+            if (r.vat.texMask[t] != VtxAttrMask::None) {
+                vtx.has_tex[t] = true;
+                if (!ReadVectorAttr(buf, off, buf_size, r.vat.texMask[t],
+                                    r.vat.texType[t], r.vat.texShift[t],
+                                    r.arrayBase[4 + t], r.arrayStride[4 + t],
+                                    r.vat.texElements[t] ? 2 : 1, vtx.tex[t]))
+                    return;
+            }
         }
-        for (int t = 1; t < 8; t++)
-            off += AttrBytes(r.vat.texMask[t], r.vat.texType[t],
-                             r.vat.texElements[t] ? 2 : 1, false);
         if (off > buf_size)
             return;
 

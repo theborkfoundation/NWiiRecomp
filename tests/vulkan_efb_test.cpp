@@ -201,6 +201,135 @@ int main() {
     ok=false;
   }
   SDL_FreeSurface(image); std::remove(blend_path.c_str());
+
+  // F-0009: MEM2 EFB copy (0x10001000) must not alias MEM1 (0x00001000).
+  constexpr uint32_t mem1_addr = 0x00001000u;
+  constexpr uint32_t mem2_addr = 0x10001000u;
+  g_stat_frames = 11;
+  renderer->Render({
+      xf(0x100e, 0), xf(0x1010, 0),
+      bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 10u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      bp(0x41, 0), bp(0x49, 0), bp(0x4a, 639 | (479u<<10)),
+      xf(0x100c, 0xff0000ff), quad(-1, 1, 0, 1, false),
+      bp(0x4b, mem1_addr >> 5), bp(0x52, 0x800),
+      xf(0x100c, 0x0000ffff), quad(-1, 1, 0, 1, false),
+      bp(0x4b, mem2_addr >> 5), bp(0x52, 0x800),
+      // Sample MEM1 (left -> red) and MEM2 (right -> blue).
+      xf(0x100c, 0xffffffff),
+      bp(0xc0, (15u<<12) | (8u<<8) | (10u<<4) | 15u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (4u<<10) | (5u<<7) | (7u<<4) | (1u<<19)),
+      bp(0x28, 1u << 6), bp(0x88, 639 | (479u<<10) | (6u<<20)),
+      bp(0x94, mem1_addr >> 5), quad(-1, 0, 0, 1, true),
+      bp(0x94, mem2_addr >> 5), quad(0, 1, 0, 1, true),
+  });
+  renderer->Present();
+  const std::string alias_path = prefix + "_11.bmp";
+  image = SDL_LoadBMP(alias_path.c_str());
+  if (!image) { std::fprintf(stderr, "alias capture: %s\n", SDL_GetError()); return 1; }
+  const auto m1 = sample(160, 240), m2 = sample(480, 240);
+  if (!(m1[0] > 200 && m1[2] < 40 && m2[2] > 200 && m2[0] < 40)) {
+    std::fprintf(stderr, "MEM1/MEM2 alias mismatch: m1=%u,%u,%u m2=%u,%u,%u\n",
+        m1[0], m1[1], m1[2], m2[0], m2[1], m2[2]);
+    ok = false;
+  }
+  SDL_FreeSurface(image); std::remove(alias_path.c_str());
+
+  // F-0009: EFB copy textures must honor stage wrap_s/wrap_t (clamp vs repeat).
+  constexpr uint32_t wrap_addr = 0x3000u;
+  g_stat_frames = 12;
+  renderer->Render({
+      xf(0x100e, 0), xf(0x1010, 0),
+      bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 10u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      xf(0x100c, 0x00ff00ff), quad(-1, 0, 0, 1, false),
+      xf(0x100c, 0x0000ffff), quad(0, 1, 0, 1, false),
+      bp(0x49, 0), bp(0x4a, 639 | (479u<<10)),
+      bp(0x4b, wrap_addr >> 5), bp(0x52, 0x800),
+      xf(0x100c, 0xffffffff),
+      bp(0xc0, (15u<<12) | (8u<<8) | (10u<<4) | 15u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (4u<<10) | (5u<<7) | (7u<<4) | (1u<<19)),
+      bp(0x88, 639 | (479u<<10) | (6u<<20)), bp(0x94, wrap_addr >> 5),
+      bp(0x80, 0), rectangle(-1, 1, 0, 1, 0, 2, true),   // top: clamp -> right=blue
+      bp(0x80, 1), rectangle(-1, 1, -1, 0, 0, 2, true),  // bottom: repeat -> right=green
+  });
+  renderer->Present();
+  const std::string wrap_path = prefix + "_12.bmp";
+  image = SDL_LoadBMP(wrap_path.c_str());
+  if (!image) { std::fprintf(stderr, "wrap capture: %s\n", SDL_GetError()); return 1; }
+  const auto clamp_r = sample(400, 120), repeat_r = sample(400, 360);
+  if (!(clamp_r[2] > 200 && clamp_r[1] < 40 &&
+        repeat_r[1] > 200 && repeat_r[2] < 40)) {
+    std::fprintf(stderr, "EFB wrap mismatch: clamp=%u,%u,%u repeat=%u,%u,%u\n",
+        clamp_r[0], clamp_r[1], clamp_r[2], repeat_r[0], repeat_r[1], repeat_r[2]);
+    ok = false;
+  }
+  SDL_FreeSurface(image); std::remove(wrap_path.c_str());
+
+  // F-0008 + F-0009 + F-0010: CPU write overwrites an EFB copy address, and
+  // TEV map=1 / tc=1 with texMtxIdx[1] works without has_tex[0].
+  constexpr uint32_t ram_addr = 0x4000u;
+  g_stat_frames = 13;
+  renderer->Render({
+      xf(0x100e, 0), xf(0x1010, 0),
+      bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 10u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      xf(0x100c, 0x00ff00ff), quad(-1, 1, 0, 1, false),
+      bp(0x49, 0), bp(0x4a, 7 | (3u<<10)),
+      bp(0x4b, ram_addr >> 5), bp(0x52, 0x800),
+  });
+  renderer->Present();
+  std::remove((prefix + "_13.bmp").c_str());
+
+  // Overwrite 0x4000 with an 8x4 RGBA8 CPU texture: left tile red, right tile blue.
+  for (uint32_t i = 0; i < 16; ++i) {
+    ctx->mmu.write16(ram_addr + i * 2, 0xFFFFu);
+    ctx->mmu.write16(ram_addr + 32 + i * 2, 0x0000u);
+    ctx->mmu.write16(ram_addr + 64 + i * 2, 0xFF00u);
+    ctx->mmu.write16(ram_addr + 96 + i * 2, 0x00FFu);
+  }
+  GXCommand mtx1{};
+  mtx1.type = GXCommandType::XFRegister;
+  mtx1.reg = 33 * 4;
+  mtx1.payload = {1,0,0,0.5f, 0,1,0,0, 0,0,1,0};
+  GXCommand map1_quad{};
+  map1_quad.type = GXCommandType::DrawPrimitive;
+  map1_quad.prim_type = 0x80;
+  const float qx[] = {-1, 1, 1, -1}, qy[] = {-1, -1, 1, 1};
+  for (int i = 0; i < 4; ++i) {
+    VertexData d{};
+    d.pos[0] = qx[i]; d.pos[1] = qy[i]; d.pre_xf = true; d.has_pos = true;
+    d.has_color = true;
+    d.color[0] = d.color[1] = d.color[2] = d.color[3] = 1.0f;
+    d.has_tex[0] = false;
+    d.has_tex[1] = true; d.tex[1][0] = 0.25f; d.tex[1][1] = 0.5f;
+    d.texMtxIdx[1] = 33;
+    map1_quad.vertices.push_back(d);
+  }
+  g_stat_frames = 14;
+  renderer->Render({
+      mtx1, bp(0x00, 2),
+      xf(0x100c, 0xffffffff),
+      bp(0xc0, (15u<<12) | (8u<<8) | (10u<<4) | 15u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (4u<<10) | (5u<<7) | (7u<<4) | (1u<<19)),
+      // map=1, coord=1 in BP 0x28: bits [2:0]=1 (map), [5:3]=1 (coord) -> 9.
+      bp(0x28, (9u) | (1u<<6)),
+      bp(0x89, 7 | (3u<<10) | (6u<<20)),
+      bp(0x95, ram_addr >> 5),
+      map1_quad,
+  });
+  renderer->Present();
+  const std::string cpu_path = prefix + "_14.bmp";
+  image = SDL_LoadBMP(cpu_path.c_str());
+  if (!image) { std::fprintf(stderr, "cpu-over-efb capture: %s\n", SDL_GetError()); return 1; }
+  const auto sampled = sample(320, 240);
+  if (!(sampled[2] > 200 && sampled[0] < 40 && sampled[1] < 40)) {
+    std::fprintf(stderr, "CPU overwrite / map1 / tc1 mismatch: %u,%u,%u\n",
+        sampled[0], sampled[1], sampled[2]);
+    ok = false;
+  }
+  SDL_FreeSurface(image); std::remove(cpu_path.c_str());
+
   std::remove((prefix+"_1.bmp").c_str());
   std::remove((prefix+"_2.bmp").c_str());
   std::remove((prefix+"_4.bmp").c_str());

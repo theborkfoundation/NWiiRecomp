@@ -25,9 +25,9 @@ with tempfile.TemporaryDirectory(prefix="nwii-tev-test-") as tmp:
         (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=1"]),
         (shader, ["-DFAST_PATH=1"]),
         (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=2"]),
-        (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=3", "-DS1_MAP=0"]),
-        (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=3", "-DS1_MAP=1"]),
-        (shader, ["-DFAST_PATH=3", "-DS1_MAP=1"]),
+        (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=3", "-DS1_MAP=0", "-DS1_TC=0"]),
+        (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=3", "-DS1_MAP=1", "-DS1_TC=1"]),
+        (shader, ["-DFAST_PATH=3", "-DS1_MAP=1", "-DS1_TC=1"]),
         (shader, ["-DNO_ALPHA_TEST=1", "-DFAST_PATH=4"]),
     ]:
         vspv = Path(tmp) / "variant.spv"

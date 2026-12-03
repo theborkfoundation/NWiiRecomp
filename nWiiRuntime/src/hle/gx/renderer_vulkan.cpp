@@ -71,6 +71,14 @@ struct TextureTupleKeyHash {
 struct EfbTexture {
   TextureEntry texture;
   bool initialized = false;
+  uint32_t ram_addr = 0;
+  uint32_t ram_bytes = 0;
+  uint32_t ram_hash = 0;
+};
+
+struct BoundTexture {
+  VkImageView view = VK_NULL_HANDLE;
+  VkSampler sampler = VK_NULL_HANDLE;
 };
 
 struct VulkanTextureKey {
@@ -139,6 +147,7 @@ struct VulkanState {
   // when the guest changes the dimensions for the same destination address.
   std::vector<std::unique_ptr<EfbTexture>> efb_textures;
   std::unordered_map<uint32_t, EfbTexture *> efb_by_address;
+  VkSampler efb_samplers[3][3]{};
   struct PendingUpload {
     VkBuffer buffer;
     VkDeviceMemory memory;
@@ -203,6 +212,8 @@ struct VulkanState {
     TextureTupleKey textures;
     std::array<float, 16> projection;
     size_t tev_index;
+    uint8_t num_stages;
+    bool no_at;
   };
   std::vector<DrawRange> draws;
   struct EfbCopy {
@@ -217,7 +228,10 @@ struct VulkanState {
   bool efb_initialized = false;
   bool frame_clear_color = false;
   std::array<float, 4> frame_clear{};
-  std::vector<VulkanTevUniform> tev_draws;
+  static constexpr uint32_t kMaxTevDraws = 16384;
+  VulkanTevUniform last_tev{};
+  bool last_tev_lit = false;
+  uint32_t tev_used = 0;
   std::unordered_map<uint64_t, VkPipeline> pipelines;
 
   VkShaderModule vert_modules[VERT_COUNT]{};
@@ -235,7 +249,7 @@ struct VulkanState {
 struct VkVertex {
   float pos[3];
   float col[4];
-  float uv[2];
+  float uv[4][4];
   float normal[3];
 };
 
@@ -822,8 +836,8 @@ uint8_t select_frag_variant(const VulkanTevUniform &u) {
   const bool no_at = (u.alpha_control[3] != 0);
 
   if (u.num_stages == 1) {
-    if (u.regs[0][2] == 0 && u.texture_flags[0][0] == 0 && out_r0(0) &&
-        id_swz(0) && std_op(0) && eq4(u.csel[0], 15, 10, 8, 15) &&
+    if (u.regs[0][2] == 0 && u.regs[0][3] == 0 && u.texture_flags[0][0] == 0 &&
+        out_r0(0) && id_swz(0) && std_op(0) && eq4(u.csel[0], 15, 10, 8, 15) &&
         eq4(u.asel[0], 7, 5, 4, 7)) {
       return no_at ? VulkanState::FRAG_FAST1_TEX0_NO_AT
                    : VulkanState::FRAG_FAST1_TEX0_AT;
@@ -836,11 +850,11 @@ uint8_t select_frag_variant(const VulkanTevUniform &u) {
     if (no_at) return VulkanState::FRAG_ST1_NO_AT;
   } else if (u.num_stages == 2) {
     const int map1 = u.regs[1][2];
-    if (u.regs[0][2] == 0 && u.texture_flags[0][0] == 0 && out_r0(0) &&
-        id_swz(0) && std_op(0) && eq4(u.csel[0], 15, 10, 8, 15) &&
+    if (u.regs[0][2] == 0 && u.regs[0][3] == 0 && u.texture_flags[0][0] == 0 &&
+        out_r0(0) && id_swz(0) && std_op(0) && eq4(u.csel[0], 15, 10, 8, 15) &&
         eq4(u.asel[0], 7, 5, 4, 7) && (map1 == 0 || map1 == 1) &&
-        u.texture_flags[1][0] == 0 && out_r0(1) &&
-        eq4(u.rswz[1], 0, 1, 2, 3) && std_op(1) &&
+        u.regs[1][3] == (map1 == 0 ? 0 : 1) && u.texture_flags[1][0] == 0 &&
+        out_r0(1) && eq4(u.rswz[1], 0, 1, 2, 3) && std_op(1) &&
         eq4(u.csel[1], 0, 2, 3, 15) && eq4(u.asel[1], 7, 5, 4, 7) &&
         u.color_chan[1][0] == u.color_chan[0][0]) {
       if (map1 == 0 && no_at) return VulkanState::FRAG_FAST2_TINT_MAP0_NO_AT;
@@ -853,14 +867,15 @@ uint8_t select_frag_variant(const VulkanTevUniform &u) {
   } else if (u.num_stages == 4 && no_at) {
     if (u.color_chan[0][0] == 7 && u.color_chan[1][0] == 7 &&
         u.color_chan[2][0] == 7 && u.color_chan[3][0] == 7 &&
-        u.regs[0][2] == 4 && u.texture_flags[0][0] == 1 && out_r0(0) &&
-        id_swz(0) && eq4(u.csel[0], 15, 8, 14, 2) &&
+        u.regs[0][2] == 4 && u.regs[0][3] == 0 && u.texture_flags[0][0] == 1 &&
+        out_r0(0) && id_swz(0) && eq4(u.csel[0], 15, 8, 14, 2) &&
         eq4(u.asel[0], 7, 4, 6, 1) && eq4(u.cop[0], 0, 0, 0, 0) &&
         eq4(u.aop[0], 1, 0, 0, 0) && u.regs[1][2] == 3 &&
-        u.texture_flags[1][0] == 1 && out_r0(1) && id_swz(1) &&
-        eq4(u.csel[1], 15, 8, 14, 0) && eq4(u.asel[1], 7, 4, 6, 0) &&
-        eq4(u.cop[1], 0, 0, 1, 0) && eq4(u.aop[1], 1, 0, 0, 0) &&
-        u.regs[2][2] == 0 && u.texture_flags[2][0] == 0 && out_r0(2) &&
+        u.regs[1][3] == 0 && u.texture_flags[1][0] == 1 && out_r0(1) &&
+        id_swz(1) && eq4(u.csel[1], 15, 8, 14, 0) &&
+        eq4(u.asel[1], 7, 4, 6, 0) && eq4(u.cop[1], 0, 0, 1, 0) &&
+        eq4(u.aop[1], 1, 0, 0, 0) && u.regs[2][2] == 0 &&
+        u.regs[2][3] == 3 && u.texture_flags[2][0] == 0 && out_r0(2) &&
         id_swz(2) && eq4(u.csel[2], 15, 8, 12, 0) &&
         eq4(u.asel[2], 4, 7, 7, 0) && eq4(u.cop[2], 0, 0, 0, 1) &&
         eq4(u.aop[2], 0, 0, 0, 1) && (u.regs[3][2] < 0 || u.regs[3][2] >= 8) &&
@@ -927,7 +942,7 @@ bool create_pipeline(VulkanState &s) {
 
   {
     constexpr uint32_t max_sets = 4096;
-    constexpr uint32_t max_draws = 16384;
+    constexpr uint32_t max_draws = VulkanState::kMaxTevDraws;
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * max_sets},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, max_sets}};
@@ -958,7 +973,7 @@ bool create_pipeline(VulkanState &s) {
   }
 
   VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-  bci.size = 8u * 1024u * 1024u;
+  bci.size = 12u * 1024u * 1024u;
   bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
   bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   check(vkCreateBuffer(s.device, &bci, nullptr, &s.vb), "vertex buffer");
@@ -1027,9 +1042,11 @@ void append_vertex(VulkanState &s, const VertexData &v) {
       std::copy(std::begin(v.norm), std::end(v.norm), std::begin(dst->normal));
     }
   }
-  const auto uv = VulkanTextureCoord(g_state, v);
-  dst->uv[0] = uv[0];
-  dst->uv[1] = uv[1];
+  for (unsigned t = 0; t < 8; ++t) {
+    const auto uv = VulkanTextureCoord(g_state, v, t);
+    dst->uv[t >> 1][(t & 1) * 2 + 0] = uv[0];
+    dst->uv[t >> 1][(t & 1) * 2 + 1] = uv[1];
+  }
   ++s.vb_used;
 }
 
@@ -1065,14 +1082,51 @@ VkSamplerAddressMode wrap_mode(uint8_t m) {
   }
 }
 
-void configure_texture(VulkanState &s, TextureEntry &out, VkFormat format,
-                       uint8_t wrap_s, uint8_t wrap_t) {
+uint32_t normalize_gx_phys_addr(uint32_t addr) {
+  return addr & 0x1FFFFFFFu;
+}
+
+uint32_t ram_span_bytes(const CPUContext &ctx, uint32_t addr, uint32_t want) {
+  (void)ctx;
+  const uint32_t p = addr & 0x3FFFFFFFu;
+  if (p < 0x01800000u) return std::min(want, 0x01800000u - p);
+  if (p >= 0x10000000u && p < 0x14000000u)
+    return std::min(want, 0x14000000u - p);
+  return 0;
+}
+
+uint32_t hash_guest_ram(const CPUContext &ctx, uint32_t addr, uint32_t want) {
+  const uint32_t span = ram_span_bytes(ctx, addr, want);
+  const uint8_t *p = span ? ctx.mmu.get_ptr(addr) : nullptr;
+  if (!p) return 0;
+  uint32_t hash = 2166136261u;
+  const uint32_t prefix = std::min<uint32_t>(span, 64u);
+  for (uint32_t i = 0; i + 4 <= prefix; i += 4) {
+    uint32_t w;
+    std::memcpy(&w, p + i, 4);
+    hash = (hash ^ w) * 16777619u;
+  }
+  const uint32_t stride = span > 32u * 4096u ? span / 4096u : 32u;
+  for (uint32_t off = prefix; off + 4 <= span; off += stride) {
+    uint32_t w;
+    std::memcpy(&w, p + off, 4);
+    hash = (hash ^ w) * 16777619u;
+  }
+  return hash;
+}
+
+void create_image_view(VulkanState &s, TextureEntry &out, VkFormat format) {
   VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   vci.image = out.image;
   vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
   vci.format = format;
   vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
   check(vkCreateImageView(s.device, &vci, nullptr, &out.view), "texture view");
+}
+
+void configure_texture(VulkanState &s, TextureEntry &out, VkFormat format,
+                       uint8_t wrap_s, uint8_t wrap_t) {
+  create_image_view(s, out, format);
 
   VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
   sci.magFilter = VK_FILTER_LINEAR;
@@ -1081,6 +1135,21 @@ void configure_texture(VulkanState &s, TextureEntry &out, VkFormat format,
   sci.addressModeV = wrap_mode(wrap_t);
   sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   check(vkCreateSampler(s.device, &sci, nullptr, &out.sampler), "sampler");
+}
+
+VkSampler get_efb_sampler(VulkanState &s, uint8_t wrap_s, uint8_t wrap_t) {
+  const uint8_t ws = (wrap_s & 3) > 2 ? 0 : (wrap_s & 3);
+  const uint8_t wt = (wrap_t & 3) > 2 ? 0 : (wrap_t & 3);
+  VkSampler &cached = s.efb_samplers[ws][wt];
+  if (cached != VK_NULL_HANDLE) return cached;
+  VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+  sci.magFilter = VK_FILTER_LINEAR;
+  sci.minFilter = VK_FILTER_LINEAR;
+  sci.addressModeU = wrap_mode(ws);
+  sci.addressModeV = wrap_mode(wt);
+  sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  check(vkCreateSampler(s.device, &sci, nullptr, &cached), "EFB sampler");
+  return cached;
 }
 
 // Upload RGBA8 pixels and bind them through a fresh descriptor set.
@@ -1142,11 +1211,19 @@ bool upload_texture(VulkanState &s, TextureEntry &out, const void *pixels,
 
 EfbTexture *get_efb_texture(VulkanState &s, uint32_t address,
                             uint32_t width, uint32_t height) {
-  address &= 0x01ffffff;
-  auto it = s.efb_by_address.find(address);
+  const uint32_t key = normalize_gx_phys_addr(address);
+  const uint32_t ram_bytes = width * height * 2u;
+  const uint32_t ram_hash = runtime::g_ctx_ptr
+      ? hash_guest_ram(*runtime::g_ctx_ptr, key, ram_bytes)
+      : 0u;
+  auto it = s.efb_by_address.find(key);
   if (it != s.efb_by_address.end() && it->second->texture.width == width &&
-      it->second->texture.height == height)
+      it->second->texture.height == height) {
+    it->second->ram_addr = key;
+    it->second->ram_bytes = ram_bytes;
+    it->second->ram_hash = ram_hash;
     return it->second;
+  }
   auto entry = std::make_unique<EfbTexture>();
   TextureEntry &out = entry->texture;
   VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -1167,35 +1244,53 @@ EfbTexture *get_efb_texture(VulkanState &s, uint32_t address,
   mem.memoryTypeIndex = find_memory_type(s, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   check(vkAllocateMemory(s.device, &mem, nullptr, &out.memory), "EFB copy memory");
   check(vkBindImageMemory(s.device, out.image, out.memory, 0), "EFB copy bind");
-  configure_texture(s, out, s.format, 0, 0);
+  create_image_view(s, out, s.format);
   out.width = width;
   out.height = height;
+  entry->ram_addr = key;
+  entry->ram_bytes = ram_bytes;
+  entry->ram_hash = ram_hash;
   EfbTexture *result = entry.get();
   s.efb_textures.push_back(std::move(entry));
-  s.efb_by_address[address] = result;
+  s.efb_by_address[key] = result;
   return result;
 }
 
-const TextureEntry *ensure_texture(VulkanState &s, const GXCommand &c, unsigned map = 0) {
-  const auto &stage = g_state.texStages[map];
-  bool textured = !c.vertices.empty() && c.vertices[0].has_tex[0] &&
-                  stage.base_addr && stage.width && stage.height;
-  if (!textured || !runtime::g_ctx_ptr) return &s.white_texture;
+bool stage_reads_texture(const TEVStage &st) {
+  return st.colorInA == 8 || st.colorInA == 9 ||
+         st.colorInB == 8 || st.colorInB == 9 ||
+         st.colorInC == 8 || st.colorInC == 9 ||
+         st.colorInD == 8 || st.colorInD == 9 ||
+         st.alphaInA == 4 || st.alphaInB == 4 ||
+         st.alphaInC == 4 || st.alphaInD == 4;
+}
 
-  auto efb = s.efb_by_address.find(stage.base_addr & 0x01ffffff);
-  if (efb != s.efb_by_address.end()) return &efb->second->texture;
+BoundTexture ensure_texture(VulkanState &s, unsigned map) {
+  static const bool no_tex = std::getenv("NWII_NOTEX") != nullptr;
+  if (no_tex || map >= 8 || !runtime::g_ctx_ptr)
+    return {s.white_texture.view, s.white_texture.sampler};
+  const auto &stage = g_state.texStages[map];
+  if (!stage.base_addr || !stage.width || !stage.height)
+    return {s.white_texture.view, s.white_texture.sampler};
+
+  const uint32_t phys = normalize_gx_phys_addr(stage.base_addr);
+  auto efb = s.efb_by_address.find(phys);
+  if (efb != s.efb_by_address.end()) {
+    const uint32_t cur_hash = hash_guest_ram(
+        *runtime::g_ctx_ptr, stage.base_addr, efb->second->ram_bytes);
+    if (cur_hash == efb->second->ram_hash) {
+      return {efb->second->texture.view,
+              get_efb_sampler(s, stage.wrap_s, stage.wrap_t)};
+    }
+    // Guest RAM at this EFB address was modified by CPU writes: retire the
+    // stale EFB copy mapping and decode the updated CPU texture instead.
+    s.efb_by_address.erase(efb);
+  }
 
   // Match the GL cache's sampled guest-data and TLUT hash. Address alone is
   // insufficient for movie planes and other textures updated in guest RAM.
   const uint32_t size = hle::texture_data_size(stage.width, stage.height, stage.format);
-  const uint32_t stride = size > 32 * 4096 ? size / 4096 : 32;
-  uint32_t hash = 2166136261u;
-  if (const uint8_t *p = runtime::g_ctx_ptr->mmu.get_ptr(stage.base_addr)) {
-    for (uint32_t off = 0; off + 4 <= size; off += stride) {
-      uint32_t w; std::memcpy(&w, p + off, 4);
-      hash = (hash ^ w) * 16777619u;
-    }
-  }
+  uint32_t hash = hash_guest_ram(*runtime::g_ctx_ptr, stage.base_addr, size);
   uint32_t entries = stage.format == 8 ? 16 : stage.format == 9 ? 256 :
                      stage.format == 10 ? 16384 : 0;
   if (stage.tlut_offset < sizeof(g_state.tlutMem)) {
@@ -1209,11 +1304,11 @@ const TextureEntry *ensure_texture(VulkanState &s, const GXCommand &c, unsigned 
     }
     for (; off < bytes; ++off) hash = (hash ^ p[off]) * 16777619u;
   }
-  VulkanTextureKey key{{stage.base_addr, stage.width, stage.height, stage.format,
+  VulkanTextureKey key{{phys, stage.width, stage.height, stage.format,
                         stage.tlut_offset, stage.tlut_format, hash},
                        stage.wrap_s, stage.wrap_t};
   auto it = s.textures.find(key);
-  if (it != s.textures.end()) return &it->second;
+  if (it != s.textures.end()) return {it->second.view, it->second.sampler};
 
   Image img = hle::decode_texture_image(*runtime::g_ctx_ptr, stage);
   TextureEntry entry;
@@ -1221,12 +1316,12 @@ const TextureEntry *ensure_texture(VulkanState &s, const GXCommand &c, unsigned 
                                    (uint32_t)img.height, stage.wrap_s,
                                    stage.wrap_t)) {
     UnloadImage(img);
-    return &s.white_texture;
+    return {s.white_texture.view, s.white_texture.sampler};
   }
   UnloadImage(img);
   entry.format = stage.format;
   auto ins = s.textures.emplace(key, entry);
-  return &ins.first->second;
+  return {ins.first->second.view, ins.first->second.sampler};
 }
 
 void append_draw(VulkanState &s, const GXCommand &c,
@@ -1300,11 +1395,12 @@ void append_draw(VulkanState &s, const GXCommand &c,
     tex_tuple.samplers.fill(s.white_texture.sampler);
     const unsigned stages = std::clamp<unsigned>(g_state.numTevStages, 1, 16);
     for (unsigned i = 0; i < stages; ++i) {
+      if (!stage_reads_texture(g_state.tevStages[i])) continue;
       unsigned map = g_state.tevStages[i].texMap;
       if (map < 8) {
-        const TextureEntry *t = ensure_texture(s, c, map);
-        tex_tuple.views[map] = t->view;
-        tex_tuple.samplers[map] = t->sampler;
+        const BoundTexture bt = ensure_texture(s, map);
+        tex_tuple.views[map] = bt.view;
+        tex_tuple.samplers[map] = bt.sampler;
       }
     }
     const std::array<float, 16> proj = VulkanProjection(g_state);
@@ -1313,26 +1409,36 @@ void append_draw(VulkanState &s, const GXCommand &c,
     VulkanState::DrawState eff_st = st;
     eff_st.vert_variant = select_vert_variant(tev_u);
     eff_st.frag_variant = select_frag_variant(tev_u);
+    const bool lit = (eff_st.vert_variant == VulkanState::VERT_FULL);
+    const bool matches_last =
+        s.tev_used > 0 && (!lit || s.last_tev_lit) &&
+        ActiveTevUniformEqual(s.last_tev, tev_u, lit);
     const bool copy_between = !s.efb_copies.empty() &&
                               s.efb_copies.back().before_draw == s.draws.size();
     if (!copy_between && !s.draws.empty()) {
       auto &prev = s.draws.back();
       if (prev.first + prev.count == first && prev.state == eff_st &&
           prev.projection == proj && prev.textures == tex_tuple &&
-          std::memcmp(&s.tev_draws[prev.tev_index], &tev_u,
-                      sizeof(VulkanTevUniform)) == 0) {
+          matches_last && prev.tev_index + 1 == s.tev_used) {
         prev.count += count;
         return;
       }
     }
-    size_t tev_index = s.tev_draws.size();
-    if (!s.tev_draws.empty() &&
-        std::memcmp(&s.tev_draws.back(), &tev_u, sizeof(VulkanTevUniform)) == 0) {
-      tev_index = s.tev_draws.size() - 1;
+    size_t tev_index = 0;
+    if (matches_last) {
+      tev_index = s.tev_used - 1;
     } else {
-      s.tev_draws.push_back(tev_u);
+      if (s.tev_used >= VulkanState::kMaxTevDraws)
+        fatal("TEV draw capacity exceeded", VK_ERROR_OUT_OF_POOL_MEMORY);
+      tev_index = s.tev_used++;
+      s.last_tev = tev_u;
+      s.last_tev_lit = lit;
+      CopyActiveTevUniform(
+          static_cast<char *>(s.tev_ptr) + tev_index * s.tev_stride, tev_u, lit);
     }
-    s.draws.push_back({first, count, eff_st, tex_tuple, proj, tev_index});
+    s.draws.push_back({first, count, eff_st, tex_tuple, proj, tev_index,
+                       static_cast<uint8_t>(tev_u.num_stages),
+                       tev_u.alpha_control[3] != 0});
   }
 }
 
@@ -1505,12 +1611,6 @@ void record_present(VulkanState &s, uint32_t image_index) {
     };
     record_copies(0);
     if (!s.draws.empty()) {
-      if (s.tev_draws.size() > 16384)
-        fatal("TEV draw capacity exceeded", VK_ERROR_OUT_OF_POOL_MEMORY);
-      for (size_t i = 0; i < s.tev_draws.size(); ++i) {
-        std::memcpy(static_cast<char *>(s.tev_ptr) + i * s.tev_stride,
-                    &s.tev_draws[i], sizeof(VulkanTevUniform));
-      }
       VkViewport viewport{0.0f, 0.0f, (float)kEfbWidth, (float)kEfbHeight, 0.0f, 1.0f};
       VkRect2D scissor{{0, 0}, {kEfbWidth, kEfbHeight}};
       vkCmdSetViewport(cmd, 0, 1, &viewport);
@@ -1646,16 +1746,19 @@ VkPipeline get_pipeline(VulkanState &s, const VulkanState::DrawState &st) {
 
   VkVertexInputBindingDescription vbd{0, sizeof(VkVertex),
                                       VK_VERTEX_INPUT_RATE_VERTEX};
-  VkVertexInputAttributeDescription vad[4]{};
+  VkVertexInputAttributeDescription vad[7]{};
   vad[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VkVertex, pos)};
   vad[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VkVertex, col)};
-  vad[2] = {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(VkVertex, uv)};
+  vad[2] = {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VkVertex, uv) + 0 * 16};
   vad[3] = {3, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VkVertex, normal)};
+  vad[4] = {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VkVertex, uv) + 1 * 16};
+  vad[5] = {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VkVertex, uv) + 2 * 16};
+  vad[6] = {6, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VkVertex, uv) + 3 * 16};
   VkPipelineVertexInputStateCreateInfo vin{
       VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
   vin.vertexBindingDescriptionCount = 1;
   vin.pVertexBindingDescriptions = &vbd;
-  vin.vertexAttributeDescriptionCount = 4;
+  vin.vertexAttributeDescriptionCount = 7;
   vin.pVertexAttributeDescriptions = vad;
 
   VkPipelineInputAssemblyStateCreateInfo ia{
@@ -1788,7 +1891,8 @@ public:
     s.commands_seen += commands.size();
     s.vb_used = 0;
     s.draws.clear();
-    s.tev_draws.clear();
+    s.tev_used = 0;
+    s.last_tev_lit = false;
     // An acquire failure can discard a frame before its first copy executes.
     // Do not let a later draw sample an image that was never initialized.
     for (auto it = s.efb_by_address.begin(); it != s.efb_by_address.end();) {
@@ -1945,12 +2049,11 @@ public:
         size_t st1 = 0, st2 = 0, st34 = 0, st5p = 0;
         size_t no_at = 0, unlit = 0, fast_alg = 0, gen_no_at = 0, fallback = 0;
         for (const auto &d : s.draws) {
-          const auto &u = s.tev_draws[d.tev_index];
-          if (u.num_stages == 1) ++st1;
-          else if (u.num_stages == 2) ++st2;
-          else if (u.num_stages <= 4) ++st34;
+          if (d.num_stages == 1) ++st1;
+          else if (d.num_stages == 2) ++st2;
+          else if (d.num_stages <= 4) ++st34;
           else ++st5p;
-          if (u.alpha_control[3] != 0) ++no_at;
+          if (d.no_at) ++no_at;
           if (d.state.vert_variant == VulkanState::VERT_UNLIT) ++unlit;
           if (d.state.frag_variant >= VulkanState::FRAG_FAST1_TEX0_NO_AT)
             ++fast_alg;
@@ -1961,11 +2064,11 @@ public:
         }
         std::fprintf(
             stderr,
-            "[VKPROF] gframe=%llu draws=%zu verts=%u tevu=%zu copies=%zu "
+            "[VKPROF] gframe=%llu draws=%zu verts=%u tevu=%u copies=%zu "
             "pipes=%zu | st=%zu/%zu/%zu/%zu noAT=%zu unlit=%zu "
             "frag(alg/noat/full)=%zu/%zu/%zu | rec=%.2fms gpu=%.2fms\n",
             (unsigned long long)g_stat_frames, s.draws.size(), s.vb_used,
-            s.tev_draws.size(), s.efb_copies.size(), s.pipelines.size(),
+            s.tev_used, s.efb_copies.size(), s.pipelines.size(),
             st1, st2, st34, st5p, no_at, unlit, fast_alg, gen_no_at, fallback,
             rec_ms, gpu_ms);
       }

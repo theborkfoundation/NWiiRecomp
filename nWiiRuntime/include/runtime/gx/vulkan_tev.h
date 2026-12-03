@@ -51,6 +51,55 @@ inline bool VulkanAlphaTestAlwaysPasses(const GXState &state) {
   return false;
 }
 
+template <typename Fn>
+inline void ForEachActiveTevRange(int num_stages, bool include_lights, Fn &&fn) {
+  const size_t stage_bytes =
+      static_cast<size_t>(std::clamp(num_stages, 1, 16)) * 16u;
+  fn(size_t{0}, offsetof(VulkanTevUniform, csel));
+  static constexpr size_t kStageOffsets[] = {
+      offsetof(VulkanTevUniform, csel),
+      offsetof(VulkanTevUniform, asel),
+      offsetof(VulkanTevUniform, cop),
+      offsetof(VulkanTevUniform, aop),
+      offsetof(VulkanTevUniform, regs),
+      offsetof(VulkanTevUniform, kcol),
+      offsetof(VulkanTevUniform, kalpha),
+      offsetof(VulkanTevUniform, rswz),
+      offsetof(VulkanTevUniform, tswz),
+      offsetof(VulkanTevUniform, texture_flags),
+      offsetof(VulkanTevUniform, color_chan),
+  };
+  for (size_t off : kStageOffsets) fn(off, stage_bytes);
+  fn(offsetof(VulkanTevUniform, alpha_control), size_t{32});
+  fn(offsetof(VulkanTevUniform, mat), size_t{80});
+  if (include_lights) fn(offsetof(VulkanTevUniform, light_col), size_t{640});
+}
+
+inline size_t CopyActiveTevUniform(void *dst, const VulkanTevUniform &u,
+                                   bool include_lights) {
+  auto *out = static_cast<char *>(dst);
+  const auto *src = reinterpret_cast<const char *>(&u);
+  size_t total = 0;
+  ForEachActiveTevRange(u.num_stages, include_lights, [&](size_t off, size_t len) {
+    std::memcpy(out + off, src + off, len);
+    total += len;
+  });
+  return total;
+}
+
+inline bool ActiveTevUniformEqual(const VulkanTevUniform &a,
+                                  const VulkanTevUniform &b,
+                                  bool include_lights) {
+  if (a.num_stages != b.num_stages) return false;
+  const auto *pa = reinterpret_cast<const char *>(&a);
+  const auto *pb = reinterpret_cast<const char *>(&b);
+  bool equal = true;
+  ForEachActiveTevRange(a.num_stages, include_lights, [&](size_t off, size_t len) {
+    if (equal && std::memcmp(pa + off, pb + off, len) != 0) equal = false;
+  });
+  return equal;
+}
+
 inline VulkanTevUniform MakeVulkanTevUniform(const GXState &state, bool chroma_bias = false) {
   VulkanTevUniform u{};
   auto unpack = [](uint32_t c, float *out) {

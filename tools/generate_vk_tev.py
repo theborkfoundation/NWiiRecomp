@@ -19,9 +19,9 @@ VARIANTS = [
     ('kTevFast1Tex0NoAtFrag', frag_shader, ['-DNO_ALPHA_TEST=1', '-DFAST_PATH=1']),
     ('kTevFast1Tex0AtFrag', frag_shader, ['-DFAST_PATH=1']),
     ('kTevFast1SolidNoAtFrag', frag_shader, ['-DNO_ALPHA_TEST=1', '-DFAST_PATH=2']),
-    ('kTevFast2TintMap0NoAtFrag', frag_shader, ['-DNO_ALPHA_TEST=1', '-DFAST_PATH=3', '-DS1_MAP=0']),
-    ('kTevFast2TintMap1NoAtFrag', frag_shader, ['-DNO_ALPHA_TEST=1', '-DFAST_PATH=3', '-DS1_MAP=1']),
-    ('kTevFast2TintMap1AtFrag', frag_shader, ['-DFAST_PATH=3', '-DS1_MAP=1']),
+    ('kTevFast2TintMap0NoAtFrag', frag_shader, ['-DNO_ALPHA_TEST=1', '-DFAST_PATH=3', '-DS1_MAP=0', '-DS1_TC=0']),
+    ('kTevFast2TintMap1NoAtFrag', frag_shader, ['-DNO_ALPHA_TEST=1', '-DFAST_PATH=3', '-DS1_MAP=1', '-DS1_TC=1']),
+    ('kTevFast2TintMap1AtFrag', frag_shader, ['-DFAST_PATH=3', '-DS1_MAP=1', '-DS1_TC=1']),
     ('kTevFast4YuvNoAtFrag', frag_shader, ['-DNO_ALPHA_TEST=1', '-DFAST_PATH=4']),
 ]
 

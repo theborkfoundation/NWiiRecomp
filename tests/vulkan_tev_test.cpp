@@ -74,6 +74,41 @@ int main() {
   always.alphaTest.comp1 = 4;
   always.alphaTest.logic = 1;
   ok = ok && VulkanAlphaTestAlwaysPasses(always);
+
+  // F-0006: compact active-range equality and copy skip unused tail stages and lights.
+  VulkanTevUniform u1{};
+  u1.num_stages = 1;
+  u1.tevcol[0][0] = 0.5f;
+  u1.csel[0][0] = 8;
+  u1.csel[1][0] = 12; // unused stage 1
+  u1.light_col[0][0] = 0.25f;
+  VulkanTevUniform u2 = u1;
+  u2.csel[1][0] = 15;
+  u2.light_col[0][0] = 0.9f;
+  ok = ok && ActiveTevUniformEqual(u1, u2, false);
+  ok = ok && !ActiveTevUniformEqual(u1, u2, true);
+  VulkanTevUniform dst{};
+  std::memset(&dst, 0xA5, sizeof(dst));
+  const size_t copied = CopyActiveTevUniform(&dst, u1, false);
+  ok = ok && copied < sizeof(VulkanTevUniform) &&
+       dst.tevcol[0][0] == 0.5f && dst.csel[0][0] == 8 &&
+       dst.csel[1][0] != 12 && dst.light_col[0][0] != 0.25f;
+
+  // F-0010: independent per-coord tex[1] + texMtxIdx[1], plus fallback to tex[0].
+  GXState tex_state{};
+  tex_state.numTexGens = 2;
+  float *tm1 = &tex_state.posMatrices[33 * 4];
+  tm1[0] = 2.0f; tm1[3] = 0.25f; tm1[5] = 4.0f; tm1[7] = -0.5f;
+  VertexData mv{};
+  mv.has_tex[0] = true; mv.tex[0][0] = 0.1f; mv.tex[0][1] = 0.2f;
+  mv.has_tex[1] = true; mv.tex[1][0] = 0.5f; mv.tex[1][1] = 0.25f;
+  mv.texMtxIdx[1] = 33;
+  const auto uv1 = VulkanTextureCoord(tex_state, mv, 1);
+  const auto uv2 = VulkanTextureCoord(tex_state, mv, 2);
+  ok = ok && std::fabs(uv1[0] - 1.25f) < 1e-6 &&
+       std::fabs(uv1[1] - 0.5f) < 1e-6 &&
+       std::fabs(uv2[0] - 0.1f) < 1e-6 &&
+       std::fabs(uv2[1] - 0.2f) < 1e-6;
   if (!ok) std::fprintf(stderr, "TEV uniform snapshot mismatch\n");
   return ok ? 0 : 1;
 }

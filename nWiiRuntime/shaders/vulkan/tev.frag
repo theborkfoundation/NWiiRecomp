@@ -8,8 +8,11 @@
 // (VK_ERROR_INITIALIZATION_FAILED
 // from the MSL compile), while plain vec4/ivec4 arrays are fine.
 layout(location = 0) in vec4 v_color;
-layout(location = 1) in vec2 v_uv;
+layout(location = 1) in vec4 v_uv01;
 layout(location = 2) in vec4 v_color1;
+layout(location = 3) in vec4 v_uv23;
+layout(location = 4) in vec4 v_uv45;
+layout(location = 5) in vec4 v_uv67;
 
 layout(set = 0, binding = 1) uniform sampler2D u_tex[8];
 
@@ -101,22 +104,36 @@ float sel_alpha(int a, vec4 r0, vec4 r1, vec4 r2, vec4 r3, float ra, float ta,
     return 0.0;
 }
 
+vec2 tex_coord(int tc) {
+    if (tc == 0) return v_uv01.xy;
+    if (tc == 1) return v_uv01.zw;
+    if (tc == 2) return v_uv23.xy;
+    if (tc == 3) return v_uv23.zw;
+    if (tc == 4) return v_uv45.xy;
+    if (tc == 5) return v_uv45.zw;
+    if (tc == 6) return v_uv67.xy;
+    if (tc == 7) return v_uv67.zw;
+    return v_uv01.xy;
+}
+
 void main() {
 #if defined(FAST_PATH) && FAST_PATH == 1
     int chan = tev.color_chan[0].x;
     vec4 ras = chan == 0 ? v_color : chan == 1 ? v_color1 : vec4(0.0, 0.0, 0.0, 1.0);
-    out_color = clamp(texture(u_tex[0], v_uv) * ras, 0.0, 1.0);
+    out_color = clamp(texture(u_tex[0], v_uv01.xy) * ras, 0.0, 1.0);
 #elif defined(FAST_PATH) && FAST_PATH == 2
     int chan = tev.color_chan[0].x;
     vec4 ras = chan == 0 ? v_color : chan == 1 ? v_color1 : vec4(0.0, 0.0, 0.0, 1.0);
     vec4 r1 = tev.tevcol[1];
     out_color = vec4(clamp(mix(ras.rgb, r1.rgb, r1.a), 0.0, 1.0), clamp(ras.a, 0.0, 1.0));
 #elif defined(FAST_PATH) && FAST_PATH == 3
-    vec4 t0 = texture(u_tex[0], v_uv);
+    vec4 t0 = texture(u_tex[0], v_uv01.xy);
 #if S1_MAP == 0
     vec4 t1 = t0;
+#elif S1_TC == 1
+    vec4 t1 = texture(u_tex[S1_MAP], v_uv01.zw);
 #else
-    vec4 t1 = texture(u_tex[S1_MAP], v_uv);
+    vec4 t1 = texture(u_tex[S1_MAP], v_uv01.xy);
 #endif
     int chan = tev.color_chan[0].x;
     vec4 ras = chan == 0 ? v_color : chan == 1 ? v_color1 : vec4(0.0, 0.0, 0.0, 1.0);
@@ -126,9 +143,9 @@ void main() {
     out_color.a = clamp(ras.a * pick(t1, tev.tswz[1].w), 0.0, 1.0);
 #elif defined(FAST_PATH) && FAST_PATH == 4
     vec4 r1 = tev.tevcol[1];
-    vec4 tex0 = texture(u_tex[4], v_uv) - vec4(0.5);
-    vec4 tex1 = texture(u_tex[3], v_uv) - vec4(0.5);
-    vec4 tex2 = texture(u_tex[0], v_uv);
+    vec4 tex0 = texture(u_tex[4], v_uv01.xy) - vec4(0.5);
+    vec4 tex1 = texture(u_tex[3], v_uv01.xy) - vec4(0.5);
+    vec4 tex2 = texture(u_tex[0], v_uv23.zw);
     vec4 r0;
     r0.rgb = r1.rgb + tex0.rgb * tev.kcol[0].rgb;
     r0.a   = r1.a   - tex0.a   * tev.kalpha[0].x;
@@ -154,7 +171,7 @@ void main() {
         ivec4 rg = tev.regs[i];
         vec3 kc = tev.kcol[i].rgb;
         float ka = tev.kalpha[i].x;
-        vec4 tex = sample_map(rg.z, v_uv);
+        vec4 tex = sample_map(rg.z, tex_coord(rg.w));
         if (tev.texture_flags[i].x != 0) tex -= vec4(0.5);
         int chan = tev.color_chan[i].x;
         vec4 raster = chan == 0 ? v_color : chan == 1 ? v_color1 : vec4(0.0, 0.0, 0.0, 1.0);

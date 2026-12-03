@@ -4,16 +4,22 @@
 // 0..w.
 layout(location = 0) in vec3 in_pos;
 layout(location = 1) in vec4 in_color;
-layout(location = 2) in vec2 in_uv;
+layout(location = 2) in vec4 in_uv01;
 layout(location = 3) in vec3 in_normal;
+layout(location = 4) in vec4 in_uv23;
+layout(location = 5) in vec4 in_uv45;
+layout(location = 6) in vec4 in_uv67;
 
 layout(push_constant) uniform U {
     mat4 mvp;
 } u;
 
 layout(location = 0) out vec4 v_color;
-layout(location = 1) out vec2 v_uv;
+layout(location = 1) out vec4 v_uv01;
 layout(location = 2) out vec4 v_color1;
+layout(location = 3) out vec4 v_uv23;
+layout(location = 4) out vec4 v_uv45;
+layout(location = 5) out vec4 v_uv67;
 
 // The same per-draw buffer used by the fragment TEV shader. Explicit offsets
 // keep the vertex-only view aligned with VulkanTevUniform's std140 layout.
@@ -94,5 +100,8 @@ void main() {
     gl_Position = p;
     v_color = dolphin_chan(0, in_pos, in_normal, in_color);
     v_color1 = dolphin_chan(1, in_pos, in_normal, in_color);
-    v_uv = in_uv;
+    v_uv01 = in_uv01;
+    v_uv23 = in_uv23;
+    v_uv45 = in_uv45;
+    v_uv67 = in_uv67;
 }
