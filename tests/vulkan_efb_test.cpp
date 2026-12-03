@@ -1,0 +1,128 @@
+// GPU integration test: draw red, copy the EFB, clear green, then sample the
+// copied red pixels on the right. Requires a Vulkan-capable SDL video session.
+#include "runtime/config.h"
+#include "runtime/cpu_context.h"
+#include "runtime/gx/renderer.h"
+#include "runtime/gx_state.h"
+#include <SDL2/SDL.h>
+#include <array>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <unistd.h>
+
+namespace nwii::runtime { CPUContext *g_ctx_ptr = nullptr; MMU *g_mmu = nullptr; }
+extern uint64_t g_stat_frames;
+using namespace nwii::runtime;
+using namespace nwii::runtime::gx;
+
+static GXCommand bp(uint16_t reg, uint32_t value) {
+  GXCommand c{}; c.type = GXCommandType::BPRegister; c.reg = reg; c.val = value; return c;
+}
+static GXCommand rectangle(float x0, float x1, float y0, float y1,
+                           float u0, float u1, bool textured) {
+  GXCommand c{}; c.type = GXCommandType::DrawPrimitive; c.prim_type = 0x80;
+  const float x[] = {x0,x1,x1,x0}, y[] = {y0,y0,y1,y1};
+  const float u[] = {u0,u1,u1,u0}, v[] = {0,0,1,1};
+  for (int i=0; i<4; ++i) {
+    VertexData d{}; d.pos[0]=x[i]; d.pos[1]=y[i]; d.pre_xf=true; d.has_pos=true;
+    d.has_color=true; d.color[0]=1; d.color[1]=textured ? 1 : 0;
+    d.color[2]=textured ? 1 : 0; d.color[3]=1;
+    d.has_tex[0]=textured; d.tex[0][0]=u[i]; d.tex[0][1]=v[i]; c.vertices.push_back(d);
+  }
+  return c;
+}
+static GXCommand quad(float x0, float x1, float u0, float u1, bool textured) {
+  return rectangle(x0, x1, -1, 1, u0, u1, textured);
+}
+int main() {
+  std::string prefix = "/tmp/nwii-vk-efb-test-" + std::to_string(getpid());
+  setenv("NWII_SCREENSHOT", prefix.c_str(), 1); setenv("NWII_SHOT_EVERY", "1", 1);
+  if (std::getenv("NWII_EFB_TEST_TEV")) setenv("NWII_VK_TEV_EXPERIMENT", "1", 1);
+  else unsetenv("NWII_VK_TEV_EXPERIMENT");
+  if (SDL_Init(SDL_INIT_VIDEO) != 0) { std::fprintf(stderr, "%s\n", SDL_GetError()); return 1; }
+  SDL_Window *w = SDL_CreateWindow("Vulkan EFB test", SDL_WINDOWPOS_UNDEFINED,
+      SDL_WINDOWPOS_UNDEFINED, 640, 480, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+  if (!w) { std::fprintf(stderr, "%s\n", SDL_GetError()); return 1; }
+  auto ctx = std::make_unique<CPUContext>(); g_ctx_ptr=ctx.get(); g_mmu=&ctx->mmu;
+  Config::get().backend = Backend::Vulkan;
+  auto renderer = IRenderer::Create(); renderer->Initialize(w);
+  constexpr uint32_t address = 0x1000;
+  std::vector<GXCommand> cmds;
+  // TEV stage: zero + texture * raster color. Set the identity swap table.
+  cmds.push_back(bp(0xf6, 4)); cmds.push_back(bp(0xf7, 14));
+  cmds.push_back(bp(0x28, 1u << 6));
+  cmds.push_back(bp(0xc0, (15u<<12) | (8u<<8) | (10u<<4) | 15u | (1u<<19)));
+  cmds.push_back(bp(0xc1, (7u<<13) | (4u<<10) | (5u<<7) | (7u<<4) | (1u<<19)));
+  cmds.push_back(bp(0x4f, 0xff00)); // clear alpha=1, red=0
+  cmds.push_back(bp(0x50, 0xff00)); // green=1, blue=0
+  cmds.push_back(quad(-1,0,0,1,false));
+  cmds.push_back(bp(0x49,0));
+  cmds.push_back(bp(0x4a,639 | (479u<<10)));
+  cmds.push_back(bp(0x4b,address>>5));
+  cmds.push_back(bp(0x52,0x800)); // copy, then clear
+  cmds.push_back(bp(0x88,639 | (479u<<10) | (6u<<20)));
+  cmds.push_back(bp(0x94,address>>5));
+  cmds.push_back(quad(0,1,0,0.5f,true));
+  g_stat_frames=1; renderer->Render(cmds); renderer->Present();
+  // Re-present the same frame: copy-image layouts and descriptors must still
+  // be valid even when no new GX frame arrived between presents.
+  g_stat_frames=2; renderer->Present();
+  // A following frame without a color clear must preserve the previous EFB.
+  // This also catches accidental redraw or clear on every presentation.
+  g_stat_frames=3; renderer->Render({}); renderer->Present();
+  const std::string path=prefix+"_3.bmp";
+  SDL_Surface *image=SDL_LoadBMP(path.c_str());
+  if (!image) { std::fprintf(stderr, "capture: %s\n", SDL_GetError()); return 1; }
+  auto sample=[&](int x,int y) {
+    uint8_t *p=static_cast<uint8_t*>(image->pixels)+y*image->pitch+x*image->format->BytesPerPixel;
+    uint32_t pixel=0; std::memcpy(&pixel,p,image->format->BytesPerPixel);
+    uint8_t r,g,b,a; SDL_GetRGBA(pixel,image->format,&r,&g,&b,&a);
+    return std::array<uint8_t,3>{r,g,b};
+  };
+  auto left=sample(160,240), right=sample(480,240);
+  bool ok=left[1]>200 && left[0]<40 && right[0]>200 && right[1]<40;
+  if (!ok) std::fprintf(stderr, "EFB copy/clear mismatch: left=%u,%u,%u right=%u,%u,%u\n",
+      left[0],left[1],left[2],right[0],right[1],right[2]);
+  SDL_FreeSurface(image); std::remove(path.c_str());
+  // A copy-to-XFB with clear sets a pending clear for the *next* frame.
+  g_stat_frames=4;
+  renderer->Render({bp(0x4f,0xff00), bp(0x50,0x00ff), bp(0x52,0x4800)});
+  renderer->Present();
+  g_stat_frames=5; renderer->Render({}); renderer->Present();
+  const std::string clear_path=prefix+"_5.bmp";
+  image=SDL_LoadBMP(clear_path.c_str());
+  if (!image) { std::fprintf(stderr, "clear capture: %s\n", SDL_GetError()); return 1; }
+  const auto cleared=sample(320,240);
+  if (!(cleared[2]>200 && cleared[0]<40 && cleared[1]<40)) {
+    std::fprintf(stderr, "pending clear mismatch: %u,%u,%u\n", cleared[0],cleared[1],cleared[2]);
+    ok=false;
+  }
+  SDL_FreeSurface(image); std::remove(clear_path.c_str());
+  // Redraw only the bottom half over the blue EFB, copy that half using GX's
+  // bottom-origin source coordinates, then sample it across the whole frame.
+  constexpr uint32_t sub_address = 0x2000;
+  g_stat_frames=6;
+  renderer->Render({bp(0x4f,0xff00), bp(0x50,0xff00),
+      rectangle(-1,1,-1,0,0,1,false), bp(0x49,0),
+      bp(0x4a,639 | (239u<<10)), bp(0x4b,sub_address>>5), bp(0x52,0x800),
+      bp(0x88,639 | (239u<<10) | (6u<<20)), bp(0x94,sub_address>>5),
+      quad(-1,1,0,1,true)});
+  renderer->Present();
+  const std::string sub_path=prefix+"_6.bmp";
+  image=SDL_LoadBMP(sub_path.c_str());
+  if (!image) { std::fprintf(stderr, "sub-rectangle capture: %s\n", SDL_GetError()); return 1; }
+  const auto sub=sample(320,240);
+  if (!(sub[0]>200 && sub[1]<40 && sub[2]<40)) {
+    std::fprintf(stderr, "EFB source rectangle mismatch: %u,%u,%u\n", sub[0],sub[1],sub[2]);
+    ok=false;
+  }
+  SDL_FreeSurface(image); std::remove(sub_path.c_str());
+  std::remove((prefix+"_1.bmp").c_str());
+  std::remove((prefix+"_2.bmp").c_str());
+  std::remove((prefix+"_4.bmp").c_str());
+  // The renderer owns process-lifetime Vulkan resources in the current backend.
+  return ok ? 0 : 1;
+}

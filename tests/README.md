@@ -33,3 +33,15 @@ until the guest acknowledges them.
 CC008004. It also parses one-shot BP masks, checks renderer state is not seeded
 by future commands, verifies konst selections affect shader keys, and reuses a
 display list under two different matrices to catch stale cached snapshots.
+
+`vulkan_tev_test` checks TEV uniform packing, per-draw projection snapshots and
+texture-matrix handling without a GPU. When `glslangValidator`, `spirv-val`,
+`spirv-dis`, and Python are available, CTest also compiles the Vulkan TEV shader
+and checks its SPIR-V uniform offsets against the host layout. For the EFB
+copy/clear/persistence and bottom-origin source-rectangle test,
+build with `-DNWII_ENABLE_VULKAN=ON -DNWII_BUILD_TESTS=ON` and run
+`cmake --build <build-dir> --target vulkan_efb_test`, then run
+`<build-dir>/tests/vulkan_efb_test` in a Vulkan-capable display session. Repeat
+with `NWII_EFB_TEST_TEV=1` for the experimental TEV path. The test creates a
+hidden SDL window and is not registered in headless CTest. Vulkan validation,
+including synchronization validation, is recommended when available.

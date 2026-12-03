@@ -88,3 +88,26 @@ add_executable(gamepad_lifetime_test gamepad_lifetime.cpp)
 target_include_directories(gamepad_lifetime_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiRuntime/src")
 target_link_libraries(gamepad_lifetime_test PRIVATE nwiiruntime)
 add_test(NAME gamepad_lifetime COMMAND gamepad_lifetime_test)
+
+add_executable(vulkan_tev_test vulkan_tev_test.cpp)
+target_include_directories(vulkan_tev_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiRuntime/include")
+add_test(NAME vulkan_tev COMMAND vulkan_tev_test)
+
+# The shader can be checked without a Vulkan device. Keep compiler tools
+# optional so ordinary CPU-only and cross-build environments need no SDK.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+find_program(NWII_GLSLANG_VALIDATOR glslangValidator)
+find_program(NWII_SPIRV_VAL spirv-val)
+find_program(NWII_SPIRV_DIS spirv-dis)
+if(Python3_Interpreter_FOUND AND NWII_GLSLANG_VALIDATOR AND NWII_SPIRV_VAL AND NWII_SPIRV_DIS)
+  add_test(NAME vulkan_tev_shader
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verify_vulkan_tev_shader.py"
+      "${NWII_GLSLANG_VALIDATOR}" "${NWII_SPIRV_VAL}" "${NWII_SPIRV_DIS}"
+      "${PROJECT_SOURCE_DIR}/nWiiRuntime/shaders/vulkan/tev.frag")
+endif()
+
+if(NWII_ENABLE_VULKAN)
+  # Requires a Vulkan-capable display; run explicitly rather than in headless CTest.
+  add_executable(vulkan_efb_test vulkan_efb_test.cpp)
+  target_link_libraries(vulkan_efb_test PRIVATE nwiiruntime)
+endif()

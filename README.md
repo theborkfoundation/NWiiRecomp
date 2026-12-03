@@ -29,6 +29,15 @@ cd export && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
 `export/` is self-contained and builds without this repository.
 
+The Vulkan backend is a work in progress. Build an export with
+`-DNWII_ENABLE_VULKAN=ON`, select `backend = "Vulkan"` in its graphics config,
+and set `NWII_VK_TEV_EXPERIMENT=1` to enable the multi-stage TEV renderer used
+for the current Rayman tests. The Wii Remote strap screen, intro video, and
+save-file menu render on the Mac; lighting, color channels, and other graphics
+features still differ from OpenGL. On macOS, a Vulkan implementation such as
+MoltenVK is required; the tested MoltenVK setup also uses
+`MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`.
+
 ## Controls
 
 Default is the horizontal Wiimote layout; `NWII_INPUT=classic` reports a

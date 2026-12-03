@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Compile and inspect the TEV shader's Vulkan 1.0 std140 interface."""
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+compiler, validator, disassembler, shader = sys.argv[1:]
+with tempfile.TemporaryDirectory(prefix="nwii-tev-test-") as tmp:
+    spv = Path(tmp) / "shader.spv"
+    subprocess.run([compiler, "-V", "--target-env", "vulkan1.0", "-Os",
+                    shader, "-o", str(spv)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([validator, "--target-env", "vulkan1.0", str(spv)], check=True)
+    source = subprocess.check_output([disassembler, str(spv)], text=True)
+
+# Corresponds to the fields and static_asserts in vulkan_tev.h, including the
+# per-stage arrays, alpha test and per-stage chroma flags.
+expected = [0, 16, 80, 144, 400, 656, 912, 1168, 1424, 1680, 1936,
+            2192, 2448, 2464, 2480]
+actual = {int(index): int(offset) for index, offset in re.findall(
+    r"OpMemberDecorate\s+%TevU\s+(\d+)\s+Offset\s+(\d+)", source)}
+for index, offset in enumerate(expected):
+    if actual.get(index) != offset:
+        raise SystemExit(f"TEV member {index}: expected offset {offset}, got {actual.get(index)}")
+print("Vulkan TEV shader compiles and matches the std140 host layout")

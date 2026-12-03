@@ -1,0 +1,94 @@
+#pragma once
+
+#include "runtime/gx_state.h"
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+
+namespace nwii::runtime::gx {
+
+// Matches the parallel std140 arrays in shaders/vulkan/tev.frag. Keep this
+// independent of Vulkan headers so state packing can be tested without a GPU.
+struct alignas(16) VulkanTevUniform {
+  int32_t num_stages;
+  int32_t padding[3];
+  float konst[4][4];
+  float tevcol[4][4];
+  int32_t csel[16][4], asel[16][4], cop[16][4], aop[16][4], regs[16][4];
+  float kcol[16][4], kalpha[16][4];
+  int32_t rswz[16][4], tswz[16][4];
+  int32_t alpha_control[4]; // comp0, comp1, logic, disabled
+  float alpha_ref[4];
+  int32_t texture_flags[16][4]; // x: apply signed chroma bias
+};
+static_assert(offsetof(VulkanTevUniform, konst) == 16);
+static_assert(offsetof(VulkanTevUniform, tevcol) == 80);
+static_assert(offsetof(VulkanTevUniform, csel) == 144);
+static_assert(offsetof(VulkanTevUniform, tswz) == 2192);
+static_assert(offsetof(VulkanTevUniform, alpha_control) == 2448);
+static_assert(offsetof(VulkanTevUniform, texture_flags) == 2480);
+static_assert(sizeof(VulkanTevUniform) == 2736);
+
+inline VulkanTevUniform MakeVulkanTevUniform(const GXState &state, bool chroma_bias = false) {
+  VulkanTevUniform u{};
+  u.num_stages = std::clamp<int>(state.numTevStages, 1, 16);
+  u.alpha_control[0] = state.alphaTest.comp0;
+  u.alpha_control[1] = state.alphaTest.comp1;
+  u.alpha_control[2] = state.alphaTest.logic;
+  static const bool no_alpha_test = std::getenv("NWII_NOALPHATEST") != nullptr;
+  u.alpha_control[3] = no_alpha_test;
+  u.alpha_ref[0] = state.alphaTest.ref0 / 255.f;
+  u.alpha_ref[1] = state.alphaTest.ref1 / 255.f;
+  uint32_t max_i8_height = 0;
+  if (chroma_bias) {
+    for (int i = 0; i < u.num_stages; ++i) {
+      unsigned map = state.tevStages[i].texMap;
+      if (map < 8 && state.texStages[map].format == 1)
+        max_i8_height = std::max(max_i8_height, state.texStages[map].height);
+    }
+  }
+  auto decode = [](uint32_t w, int shift) {
+    int v = (w >> shift) & 0x7ff;
+    if (v & 0x400) v -= 0x800;
+    return v / 255.0f;
+  };
+  for (int i = 0; i < 4; ++i) {
+    uint32_t ra = state.bp[0xe0 + 2*i], bg = state.bp[0xe1 + 2*i];
+    float *r = (ra & 0x800000) ? u.konst[i] : u.tevcol[i];
+    float *b = (bg & 0x800000) ? u.konst[i] : u.tevcol[i];
+    r[0] = decode(ra, 0); r[3] = decode(ra, 12);
+    b[2] = decode(bg, 0); b[1] = decode(bg, 12);
+  }
+  for (int i = 0; i < u.num_stages; ++i) {
+    const auto &s = state.tevStages[i];
+    if (s.texMap < 8 && max_i8_height && state.texStages[s.texMap].format == 1 &&
+        state.texStages[s.texMap].height < max_i8_height)
+      u.texture_flags[i][0] = 1;
+    const int cs[] = {s.colorInA,s.colorInB,s.colorInC,s.colorInD};
+    const int as[] = {s.alphaInA,s.alphaInB,s.alphaInC,s.alphaInD};
+    const int co[] = {s.colorOp,s.colorBias,s.colorScale,s.colorClamp};
+    const int ao[] = {s.alphaOp,s.alphaBias,s.alphaScale,s.alphaClamp};
+    const int rg[] = {s.colorRegId,s.alphaRegId,s.texMap,s.texCoord};
+    for (int j=0;j<4;++j) { u.csel[i][j]=cs[j]; u.asel[i][j]=as[j];
+      u.cop[i][j]=co[j]; u.aop[i][j]=ao[j]; u.regs[i][j]=rg[j]; }
+    uint32_t k = state.bp[0xf6 + i/2];
+    const int kc = (k >> ((i&1) ? 14 : 4)) & 31;
+    const int ka = (k >> ((i&1) ? 19 : 9)) & 31;
+    for (int j=0;j<3;++j) {
+      u.kcol[i][j] = kc <= 7 ? (8-kc)/8.f :
+          kc >= 12 && kc <= 15 ? u.konst[kc-12][j] :
+          kc >= 16 ? u.konst[(kc-16)%4][(kc-16)/4] : 0.f;
+    }
+    u.kalpha[i][0] = ka <= 7 ? (8-ka)/8.f :
+        ka >= 16 ? u.konst[(ka-16)%4][(ka-16)/4] : 0.f;
+    const uint32_t ae = state.bp[0xc1 + i*2];
+    auto swap = [&](int table, int32_t *dst) {
+      uint32_t rg = state.bp[0xf6 + table*2], ba = state.bp[0xf7 + table*2];
+      dst[0] = rg & 3; dst[1] = (rg>>2)&3; dst[2] = ba&3; dst[3] = (ba>>2)&3;
+    };
+    swap(ae & 3, u.rswz[i]); swap((ae>>2)&3, u.tswz[i]);
+  }
+  return u;
+}
+} // namespace nwii::runtime::gx

@@ -1,0 +1,148 @@
+#version 450
+// GX TEV combiner as a runtime ubershader: the stage chain arrives in a uniform
+// block instead of being baked into shader source, so a state change costs a
+// buffer write rather than a pipeline compile.
+//
+// Stage fields are parallel arrays rather than an array of structs: MoltenVK
+// failed to compile a pipeline reading a struct array from a uniform block
+// (VK_ERROR_INITIALIZATION_FAILED
+// from the MSL compile), while plain vec4/ivec4 arrays are fine.
+layout(location = 0) in vec4 v_color;
+layout(location = 1) in vec2 v_uv;
+
+layout(set = 0, binding = 1) uniform sampler2D u_tex[8];
+
+layout(set = 0, binding = 2) uniform TevU {
+    int num_stages;
+    // std140 aligns the following vec4 to offset 16. An int[3] here would
+    // occupy three 16-byte slots, not 12 bytes, and shift every later member.
+    vec4 konst[4];
+    vec4 tevcol[4];
+    ivec4 csel[16];   // colour inputs A, B, C, D
+    ivec4 asel[16];   // alpha inputs A, B, C, D
+    ivec4 cop[16];    // colour op, bias, scale, clamp
+    ivec4 aop[16];
+    ivec4 regs[16];   // colour reg id, alpha reg id, tex map, tex coord
+    vec4 kcol[16];    // constant colour, resolved on the CPU
+    vec4 kalpha[16];  // x holds the constant alpha
+    ivec4 rswz[16];   // rasterised-colour channel swap (BP 0xF6 tables)
+    ivec4 tswz[16];   // texture-colour channel swap
+    ivec4 alpha_control;
+    vec4 alpha_ref;
+    ivec4 texture_flags[16];
+} tev;
+
+layout(location = 0) out vec4 out_color;
+
+float pick(vec4 v, int i) {
+    return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
+}
+
+bool alpha_compare(float a, float r, int op) {
+    if (op == 0) return false;
+    if (op == 1) return a < r;
+    if (op == 2) return a == r;
+    if (op == 3) return a <= r;
+    if (op == 4) return a > r;
+    if (op == 5) return a != r;
+    if (op == 6) return a >= r;
+    return true;
+}
+
+// Constant sampler indices avoid requiring optional dynamic sampler indexing.
+vec4 sample_map(int map, vec2 uv) {
+    switch (map) {
+    case 0: return texture(u_tex[0], uv);
+    case 1: return texture(u_tex[1], uv);
+    case 2: return texture(u_tex[2], uv);
+    case 3: return texture(u_tex[3], uv);
+    case 4: return texture(u_tex[4], uv);
+    case 5: return texture(u_tex[5], uv);
+    case 6: return texture(u_tex[6], uv);
+    case 7: return texture(u_tex[7], uv);
+    default: return vec4(1.0);
+    }
+}
+
+vec4 swz(vec4 v, ivec4 i) {
+    return vec4(pick(v, i.x), pick(v, i.y), pick(v, i.z), pick(v, i.w));
+}
+
+vec3 sel_color(int a, vec4 r0, vec4 r1, vec4 r2, vec4 r3, vec4 ras, vec4 tex,
+               vec3 kc) {
+    if (a < 2) return a == 0 ? r0.rgb : vec3(r0.a);
+    if (a < 4) return a == 2 ? r1.rgb : vec3(r1.a);
+    if (a < 6) return a == 4 ? r2.rgb : vec3(r2.a);
+    if (a < 8) return a == 6 ? r3.rgb : vec3(r3.a);
+    if (a == 8) return tex.rgb;
+    if (a == 9) return vec3(tex.a);
+    if (a == 10) return ras.rgb;
+    if (a == 11) return vec3(ras.a);
+    if (a == 12) return vec3(1.0);
+    if (a == 13) return vec3(0.5);
+    if (a == 14) return kc;
+    return vec3(0.0);
+}
+
+float sel_alpha(int a, vec4 r0, vec4 r1, vec4 r2, vec4 r3, float ra, float ta,
+                float ka) {
+    if (a == 0) return r0.a;
+    if (a == 1) return r1.a;
+    if (a == 2) return r2.a;
+    if (a == 3) return r3.a;
+    if (a == 4) return ta;
+    if (a == 5) return ra;
+    if (a == 6) return ka;
+    return 0.0;
+}
+
+void main() {
+    // The GX TEV registers start from the TEV colour registers, not from zero.
+    vec4 r0 = tev.tevcol[0], r1 = tev.tevcol[1];
+    vec4 r2 = tev.tevcol[2], r3 = tev.tevcol[3];
+
+    for (int i = 0; i < tev.num_stages; ++i) {
+        ivec4 cs = tev.csel[i];
+        ivec4 as = tev.asel[i];
+        ivec4 cp = tev.cop[i];
+        ivec4 ap = tev.aop[i];
+        ivec4 rg = tev.regs[i];
+        vec3 kc = tev.kcol[i].rgb;
+        float ka = tev.kalpha[i].x;
+        vec4 tex = sample_map(rg.z, v_uv);
+        if (tev.texture_flags[i].x != 0) tex -= vec4(0.5);
+        vec4 rasw = swz(v_color, tev.rswz[i]);
+        tex = swz(tex, tev.tswz[i]);
+        vec3 ca = sel_color(cs.x, r0, r1, r2, r3, rasw, tex, kc);
+        vec3 cb = sel_color(cs.y, r0, r1, r2, r3, rasw, tex, kc);
+        vec3 cc = sel_color(cs.z, r0, r1, r2, r3, rasw, tex, kc);
+        vec3 cd = sel_color(cs.w, r0, r1, r2, r3, rasw, tex, kc);
+        float aa = sel_alpha(as.x, r0, r1, r2, r3, rasw.a, tex.a, ka);
+        float ba = sel_alpha(as.y, r0, r1, r2, r3, rasw.a, tex.a, ka);
+        float ca2 = sel_alpha(as.z, r0, r1, r2, r3, rasw.a, tex.a, ka);
+        float da = sel_alpha(as.w, r0, r1, r2, r3, rasw.a, tex.a, ka);
+        vec3 c = cp.x == 1 ? cd - mix(ca, cb, cc) : cd + mix(ca, cb, cc);
+        float a = ap.x == 1 ? da - mix(aa, ba, ca2) : da + mix(aa, ba, ca2);
+        c += cp.y == 1 ? 0.5 : cp.y == 2 ? -0.5 : 0.0;
+        a += ap.y == 1 ? 0.5 : ap.y == 2 ? -0.5 : 0.0;
+        if (cp.z == 1) c *= 2.0; else if (cp.z == 2) c *= 4.0;
+        else if (cp.z == 3) c *= 0.5;
+        if (ap.z == 1) a *= 2.0; else if (ap.z == 2) a *= 4.0;
+        else if (ap.z == 3) a *= 0.5;
+        if (cp.w == 1) c = clamp(c, 0.0, 1.0);
+        if (ap.w == 1) a = clamp(a, 0.0, 1.0);
+        if (rg.x == 0) r0.rgb = c; else if (rg.x == 1) r1.rgb = c;
+        else if (rg.x == 2) r2.rgb = c; else r3.rgb = c;
+        if (rg.y == 0) r0.a = a; else if (rg.y == 1) r1.a = a;
+        else if (rg.y == 2) r2.a = a; else r3.a = a;
+    }
+
+    out_color = r0;
+    if (tev.alpha_control.w == 0) {
+        bool a = alpha_compare(out_color.a, tev.alpha_ref.x, tev.alpha_control.x);
+        bool b = alpha_compare(out_color.a, tev.alpha_ref.y, tev.alpha_control.y);
+        int op = tev.alpha_control.z;
+        bool pass = op == 0 ? a && b : op == 1 ? a || b : op == 2 ? a != b : a == b;
+        if (!pass) discard;
+    }
+}
