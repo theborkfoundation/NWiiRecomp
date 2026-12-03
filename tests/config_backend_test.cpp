@@ -1,6 +1,6 @@
-// Backend selection: the documented "OpenGLES" spelling is accepted
-// case-insensitively, OpenGL remains the default, and unknown values fall back
-// to it.
+// Backend selection: Vulkan is the default when no config file is loaded, the
+// documented "OpenGLES" / "Vulkan" / "OpenGL" spellings are accepted
+// case-insensitively, and unknown values fall back to OpenGL.
 #include "runtime/config.h"
 
 #include <cstdio>
@@ -34,6 +34,10 @@ int main() {
   const fs::path cfg = root / "config.toml";
 
   auto &config = Config::get();
+
+  CHECK(config.backend == Backend::Vulkan);
+  config.load((root / "missing.toml").string());
+  CHECK(config.backend == Backend::Vulkan);
 
   for (const char *value : {"OpenGLES", "opengles", "OpenGLEs"}) {
     load_backend(cfg, value);

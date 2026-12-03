@@ -181,6 +181,26 @@ int main() {
     ok=false;
   }
   SDL_FreeSurface(image); std::remove(channel_path.c_str());
+  // GX blend dst_factor=2 means SRC_COLOR, not DST_COLOR. Over a green EFB,
+  // blending red with src=ONE (1), dst=SRC_COLOR (2) must produce red (not
+  // yellow). Two consecutive identical quads also exercise draw batching.
+  g_stat_frames=10;
+  renderer->Render({xf(0x100e, 0), xf(0x1010, 0), xf(0x100c, 0x00ff00ff),
+      bp(0x41, 0), quad(-1,1,0,1,false),
+      xf(0x100c, 0xff0000ff), bp(0x41, 1u | (2u<<5) | (1u<<8)),
+      quad(-1,0,0,1,false), quad(0,1,0,1,false)});
+  renderer->Present();
+  const std::string blend_path=prefix+"_10.bmp";
+  image=SDL_LoadBMP(blend_path.c_str());
+  if (!image) { std::fprintf(stderr, "blend capture: %s\n", SDL_GetError()); return 1; }
+  const auto blend_l=sample(160,240), blend_r=sample(480,240);
+  if (!(blend_l[0]>200 && blend_l[1]<40 && blend_l[2]<40 &&
+        blend_r[0]>200 && blend_r[1]<40 && blend_r[2]<40)) {
+    std::fprintf(stderr, "blend dst factor mismatch: left=%u,%u,%u right=%u,%u,%u\n",
+        blend_l[0],blend_l[1],blend_l[2],blend_r[0],blend_r[1],blend_r[2]);
+    ok=false;
+  }
+  SDL_FreeSurface(image); std::remove(blend_path.c_str());
   std::remove((prefix+"_1.bmp").c_str());
   std::remove((prefix+"_2.bmp").c_str());
   std::remove((prefix+"_4.bmp").c_str());

@@ -79,6 +79,9 @@ DEFAULT_PACKAGES = [
     # the libavcodec/libavutil runtime shared objects the export links against.
     "libavcodec-dev",
     "libavutil-dev",
+    # Native Vulkan backend (enabled by default in nWiiRuntime). Pulls in
+    # vulkan/vulkan.h and libvulkan.so alongside libvulkan1.
+    "libvulkan-dev",
 ]
 
 # Not build inputs; their payloads only bloat the sysroot.

@@ -56,7 +56,7 @@ public:
     bool load_game_profile();
 
     Platform platform = Platform::Wii;
-    Backend backend = Backend::OpenGL;
+    Backend backend = Backend::Vulkan;
     bool enable_vsync = true;
     int window_width = 640;
     int window_height = 480;

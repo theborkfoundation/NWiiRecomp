@@ -38,9 +38,9 @@ display list under two different matrices to catch stale cached snapshots.
 texture-matrix handling without a GPU. When `glslangValidator`, `spirv-val`,
 `spirv-dis`, and Python are available, CTest also compiles the Vulkan TEV and
 vertex shaders and checks their SPIR-V uniform offsets against the host layout.
-For the EFB copy/clear/persistence, bottom-origin source-rectangle and GX
-material/raster color channel tests,
-build with `-DNWII_ENABLE_VULKAN=ON -DNWII_BUILD_TESTS=ON` and run
+For the EFB copy/clear/persistence, bottom-origin source-rectangle, GX
+material/raster color channel, and blend factor tests,
+build with `-DNWII_BUILD_TESTS=ON` and run
 `cmake --build <build-dir> --target vulkan_efb_test`, then run
 `<build-dir>/tests/vulkan_efb_test` in a Vulkan-capable display session. The
 test creates a hidden SDL window and is not registered in headless CTest.

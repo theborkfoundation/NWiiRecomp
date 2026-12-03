@@ -37,11 +37,11 @@ if(NOT EXISTS "${NWII_SYSROOT}/usr/include/SDL2/SDL.h")
         "Run: tools/ubuntu-sysroot.py")
 endif()
 
-# zig targets an older glibc than the sysroot's own libraries assume: the noble
+# zig targets an older glibc than the sysroot's own libraries assume: the
 # Vulkan loader references __isoc23_* (GLIBC_2.38) and dlopen (GLIBC_2.34),
-# which the default target cannot resolve. Name the target image's glibc when a
-# sysroot library needs it; Vulkan builds do.
-set(NWII_GLIBC "" CACHE STRING
+# which the default target cannot resolve. Default to 2.39 (noble/Rocknix);
+# override with -DNWII_GLIBC="" for older non-Vulkan targets.
+set(NWII_GLIBC "2.39" CACHE STRING
     "glibc version for the zig target, e.g. 2.39 (empty keeps zig's default)")
 if(NWII_GLIBC)
     string(APPEND CMAKE_C_FLAGS_INIT
