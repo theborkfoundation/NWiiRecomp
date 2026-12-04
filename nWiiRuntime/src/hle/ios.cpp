@@ -954,6 +954,13 @@ bool process_pending_callbacks(CPUContext &ctx) {
 }
 
 static __attribute__((noinline)) bool process_pending_callbacks_slow(CPUContext &ctx) {
+  // NWII_MIPS_CAP: bound guest instruction throughput here because this slow
+  // path is entered at most once per ~2048 retired instructions (see the
+  // 2048-instruction throttle above). Throttling in the generated code would
+  // tax every instruction; sleeping in the poll path costs nothing and the
+  // idle spin is just as rate-limited as real work. No-op unless configured.
+  ctx.mips_throttle();
+
   if (s_env_sample()) {
     static uint64_t sample_n = 0;
     if ((++sample_n % 20000) == 0) {

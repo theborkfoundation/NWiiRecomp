@@ -153,6 +153,15 @@ the on-screen overlay. The column order is the header the runtime writes
 `hdr` (`fifo.headerless_vertices`), `dl` (`dl.rejected`) and `bad`
 (`fifo.bad_continuation`).
 
+`NWII_MIPS_CAP=<n>` (minimum 1) bounds guest translated-instruction throughput
+to `n` MIPS, for reproducing a low-end CPU on a fast host. It throttles guest
+work only; host rendering keeps its own speed, so it models a weak CPU rather
+than a weak GPU. The limiter sleeps in the poll path (about once per 2048
+retired instructions) and the guest timebase remains wall-clock derived, so
+guest-visible time stays correct while less work completes. At 30 MIPS a Mac
+run reports `mips=30.0` at 60 presented fps; at 5 MIPS the guest stops submitting
+draws early. The limiter is off unless the variable is set.
+
 `perf` differs per bed:
 
 - **VM:** the hardware PMU is not exposed under HVF (`perf stat -e cycles` says

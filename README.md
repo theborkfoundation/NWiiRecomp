@@ -29,6 +29,12 @@ cd export && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
 `export/` is self-contained and builds without this repository.
 
+`NWII_MIPS_CAP=<n>` bounds guest execution to `n` million translated
+instructions per second (minimum 1). The guest keeps its wall-clock-derived
+timebase, so the game behaves as it would on a slower CPU; `NWII_PERF=1`
+reports the capped rate in its `mips` column. It throttles translated guest
+work only, not host rendering.
+
 Vulkan is built in and is the default backend when no configuration file is
 provided; select `backend = "Vulkan"`, `"OpenGL"`, or `"OpenGLES"` in the
 graphics config. The Wii Remote strap screen, title screen, and save-file menu

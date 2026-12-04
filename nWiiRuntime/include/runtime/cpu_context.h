@@ -13,6 +13,7 @@
 #include <atomic>
 #include <queue>
 #include <stack>
+#include <thread>
 
 namespace nwii {
 namespace runtime {
@@ -612,6 +613,24 @@ struct CPUContext {
   uint64_t tb_scale = 0;
   bool tb_use_inst = false;
 
+  // ---- Guest instruction-rate cap (NWII_MIPS_CAP) ----------------------
+  // Simulates a slower CPU by bounding how many guest instructions retire per
+  // wall-clock second. The guest's timebase stays wall-clock derived, exactly
+  // as on real hardware, so the game sees the same amount of time but gets
+  // less work done - the shape of a weaker device. 0/absent disables it.
+  //
+  // The limiter runs from the poll path (at most once per ~2048 retired
+  // instructions), never from the generated per-instruction code. It is a
+  // token bucket: the guest may run at host speed for at most one
+  // mips_burst_ticks window, then sleeps until it is back on schedule. Sleep
+  // overshoots become credit, so the long-run rate is the requested one
+  // without depending on scheduler wakeup granularity.
+  double mips_cap = 0.0;
+  uint64_t mips_ticks_per_inst = 0; // wall ticks per guest instruction, 32.32
+  uint64_t mips_burst_ticks = 0;    // allowed run-ahead, currently 1 ms
+  uint64_t mips_anchor_wall = 0;
+  uint64_t mips_anchor_inst = 0;
+
   // Monotonic wall clock in cheap ticks. On aarch64 the architected counter is
   // a single `mrs cntvct_el0` (~8.6 ns measured on the A53) where
   // steady_clock::now() goes through the vDSO and costs ~53 ns, and
@@ -691,6 +710,102 @@ struct CPUContext {
     tb_start = wall_ticks();
     const uint64_t tps = wall_ticks_per_sec();
     tb_scale = tps ? (uint64_t)(((unsigned __int128)tb_freq << 32) / tps) : 0;
+    init_mips_cap();
+  }
+
+  // Parse NWII_MIPS_CAP and arm the limiter. Values below 1 MIPS are refused:
+  // they only make shutdown take longer, and no device being simulated is that
+  // slow. The schedule is anchored here rather than on the first poll, so boot
+  // instructions count against the cap from the start.
+  void init_mips_cap() {
+    const char *e = std::getenv("NWII_MIPS_CAP");
+    if (!e || !e[0])
+      return;
+    char *end = nullptr;
+    const double mips = std::strtod(e, &end);
+    if (end == e || !(mips >= 1.0)) {
+      std::cerr << "[Perf] NWII_MIPS_CAP=\"" << e
+                << "\" ignored; expected guest MIPS >= 1" << std::endl;
+      return;
+    }
+    if (mips > 100000.0)
+      std::cout << "[Perf] NWII_MIPS_CAP clamped to 100000 MIPS" << std::endl;
+    set_mips_cap(mips);
+    std::cout << "[Perf] MIPS cap: " << mips_cap
+              << " guest MIPS (simulating a slower CPU)" << std::endl;
+  }
+
+  // Arm/update the limiter. Exposed so tests can drive it without the
+  // environment. Changing it once the CPU thread is running is not
+  // synchronised, so the runtime only sets it before the thread starts.
+  void set_mips_cap(double mips) {
+    if (!(mips >= 1.0)) {
+      mips_cap = 0.0;
+      mips_ticks_per_inst = 0;
+      mips_burst_ticks = 0;
+      return;
+    }
+    if (mips > 100000.0)
+      mips = 100000.0;
+    mips_cap = mips;
+    const uint64_t tps = wall_ticks_per_sec();
+    // 32.32 fixed point, like tb_scale: the hot comparison never divides.
+    mips_ticks_per_inst =
+        (uint64_t)(((unsigned __int128)tps << 32) / (uint64_t)(mips * 1.0e6));
+    if (mips_ticks_per_inst == 0)
+      mips_ticks_per_inst = 1;
+    mips_burst_ticks = tps / 1000; // 1 ms of allowed run-ahead
+    mips_anchor_wall = wall_ticks();
+    mips_anchor_inst = inst_count;
+  }
+
+  // Sleep until the retired instruction count is back inside the allowed
+  // schedule. Called from process_pending_callbacks' slow path, i.e. roughly
+  // once per 2048 instructions, so the cost is irrelevant next to the poll
+  // body and the per-instruction path stays untouched.
+  __attribute__((noinline)) void mips_throttle() {
+    if (__builtin_expect(mips_ticks_per_inst == 0, 1))
+      return;
+    const uint64_t tps = wall_ticks_per_sec();
+    const uint64_t now = wall_ticks();
+    if (__builtin_expect(now < mips_anchor_wall ||
+                             inst_count < mips_anchor_inst,
+                         0)) {
+      mips_anchor_wall = now;
+      mips_anchor_inst = inst_count;
+      return;
+    }
+    const uint64_t retired = inst_count - mips_anchor_inst;
+    const uint64_t elapsed = now - mips_anchor_wall;
+    const uint64_t budget =
+        (uint64_t)(((unsigned __int128)retired * mips_ticks_per_inst) >> 32);
+    if (budget <= elapsed) {
+      // Already slower than the requested rate (blocked on rendering, IOS or
+      // vsync). Do not bank that idle time as an unlimited future burst.
+      if (elapsed - budget > mips_burst_ticks) {
+        mips_anchor_wall = now - mips_burst_ticks;
+        mips_anchor_inst = inst_count;
+      }
+      return;
+    }
+    const uint64_t ahead = budget - elapsed;
+    if (ahead <= mips_burst_ticks)
+      return; // host ran ahead, but only by the bounded window
+    uint64_t remaining = ahead;
+    const uint64_t chunk_max = tps / 50; // wake at most every 20 ms
+    while (remaining) {
+      const uint64_t chunk = remaining < chunk_max ? remaining : chunk_max;
+      const uint64_t ns =
+          (uint64_t)(((unsigned __int128)chunk * 1000000000ull) / tps);
+      std::this_thread::sleep_for(std::chrono::nanoseconds(ns ? ns : 1));
+      remaining -= chunk;
+      if (!is_running.load(std::memory_order_relaxed))
+        return;
+    }
+    // Consume the budget that was slept off and keep any oversleep as bounded
+    // credit for the next window.
+    mips_anchor_wall += budget;
+    mips_anchor_inst = inst_count;
   }
 
   

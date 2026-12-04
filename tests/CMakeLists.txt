@@ -84,6 +84,10 @@ add_executable(context_reschedule_test context_reschedule.cpp)
 target_link_libraries(context_reschedule_test PRIVATE nwiiruntime)
 add_test(NAME context_reschedule COMMAND context_reschedule_test)
 
+add_executable(mips_cap_test mips_cap.cpp)
+target_link_libraries(mips_cap_test PRIVATE nwiiruntime)
+add_test(NAME mips_cap COMMAND mips_cap_test)
+
 add_executable(gamepad_lifetime_test gamepad_lifetime.cpp)
 target_include_directories(gamepad_lifetime_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiRuntime/src")
 target_link_libraries(gamepad_lifetime_test PRIVATE nwiiruntime)
