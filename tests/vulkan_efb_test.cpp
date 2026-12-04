@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <unistd.h>
@@ -405,6 +406,276 @@ int main() {
     ok = false;
   }
   SDL_FreeSurface(image); std::remove(lru_path.c_str());
+
+  // Exercise every GX TEV color compare mode, including independent RGB8
+  // comparisons, and select different final color/alpha destination registers.
+  // A=(160,60,30), B=(100,100,30); C=white and D=zero.
+  std::vector<GXCommand> compare_cmds{
+      bp(0x00, 1), bp(0x28, 1u << 6), bp(0x41, 0),
+      xf(0x100e, 0), xf(0x1010, 0), xf(0x100c, 0xa03c1eff),
+      bp(0xe2, 100u | (255u << 12)), bp(0xe3, 30u | (100u << 12)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19) | (3u<<22))};
+  for (unsigned mode = 0; mode < 8; ++mode) {
+    compare_cmds.push_back(bp(0xc0, (10u<<12) | (2u<<8) | (12u<<4) | 15u |
+        (3u<<16) | ((mode&1u)<<18) | (1u<<19) | ((mode>>1)<<20) | (2u<<22)));
+    const float left = -1.f + mode * 0.25f;
+    compare_cmds.push_back(quad(left, left + 0.25f, 0, 1, false));
+  }
+  g_stat_frames = 19;
+  renderer->Render(compare_cmds); renderer->Present();
+  const std::string compare_path = prefix + "_19.bmp";
+  image = SDL_LoadBMP(compare_path.c_str());
+  if (!image) { std::fprintf(stderr, "compare capture: %s\n", SDL_GetError()); return 1; }
+  const std::array<std::array<uint8_t, 3>, 8> expected_compare{{
+      {255,255,255}, {0,0,0}, {0,0,0}, {0,0,0},
+      {0,0,0}, {0,0,0}, {255,0,0}, {0,0,255}}};
+  for (unsigned mode = 0; mode < 8; ++mode) {
+    const auto actual = sample(40 + mode * 80, 240);
+    for (unsigned c = 0; c < 3; ++c) {
+      if (std::abs(int(actual[c]) - int(expected_compare[mode][c])) > 10) {
+        std::fprintf(stderr, "TEV compare %u mismatch: %u,%u,%u\n", mode,
+                     actual[0], actual[1], actual[2]);
+        ok = false;
+        break;
+      }
+    }
+  }
+  SDL_FreeSurface(image); std::remove(compare_path.c_str());
+
+  // Alpha compare modes 0..5 compare the color inputs, while 6..7 compare
+  // alpha inputs. Alpha test makes the result visible over a red background.
+  std::vector<GXCommand> alpha_compare_cmds{
+      bp(0x00, 1), bp(0x28, 0), bp(0x41, 0),
+      bp(0xf3, (7u<<16) | (7u<<19)),
+      xf(0x100e, 0), xf(0x1010, 0), xf(0x100c, 0xff0000ff),
+      bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 10u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      quad(-1,1,0,1,false),
+      xf(0x100c, 0xa03c1eff), bp(0xe2, 100u | (200u<<12)),
+      bp(0xe3, 30u | (100u<<12)), bp(0xf6, 4),
+      bp(0xf3, 128u | (4u<<16) | (7u<<19)),
+      bp(0xc0, (10u<<12) | (2u<<8) | (15u<<4) | 12u | (1u<<19) | (2u<<22))};
+  for (unsigned mode = 0; mode < 8; ++mode) {
+    alpha_compare_cmds.push_back(bp(0xc1, (5u<<13) | (1u<<10) | (6u<<7) |
+        (7u<<4) | (3u<<16) | ((mode&1u)<<18) | (1u<<19) |
+        ((mode>>1)<<20) | (3u<<22)));
+    const float left = -1.f + mode * 0.25f;
+    alpha_compare_cmds.push_back(quad(left, left + 0.25f, 0, 1, false));
+  }
+  g_stat_frames = 20;
+  renderer->Render(alpha_compare_cmds); renderer->Present();
+  const std::string alpha_compare_path = prefix + "_20.bmp";
+  image = SDL_LoadBMP(alpha_compare_path.c_str());
+  if (!image) { std::fprintf(stderr, "alpha compare capture: %s\n", SDL_GetError()); return 1; }
+  for (unsigned mode = 0; mode < 8; ++mode) {
+    const auto actual = sample(40 + mode * 80, 240);
+    const bool white = mode == 0 || mode == 6;
+    if (!(actual[0] > 245 && (white ? actual[1] > 245 && actual[2] > 245 :
+                                    actual[1] < 10 && actual[2] < 10))) {
+      std::fprintf(stderr, "TEV alpha compare %u mismatch: %u,%u,%u\n", mode,
+                   actual[0], actual[1], actual[2]);
+      ok = false;
+    }
+  }
+  SDL_FreeSurface(image); std::remove(alpha_compare_path.c_str());
+
+  // Two-vertex GX_LINES, GX_LINESTRIP and the alternate quad opcode must
+  // survive primitive expansion and use separate Vulkan pipeline topology.
+  auto line = [](uint8_t type, std::initializer_list<std::array<float, 2>> points) {
+    GXCommand cmd{}; cmd.type = GXCommandType::DrawPrimitive; cmd.prim_type = type;
+    for (auto p : points) {
+      VertexData v{}; v.pos[0] = p[0]; v.pos[1] = p[1];
+      v.has_pos = true; v.pre_xf = true; cmd.vertices.push_back(v);
+    }
+    return cmd;
+  };
+  auto quad2 = rectangle(-0.1f, 0.1f, -0.1f, 0.1f, 0, 1, false);
+  quad2.prim_type = 0x88;
+  g_stat_frames = 21;
+  renderer->Render({bp(0x00, 1), bp(0x28, 0), bp(0x41, 0),
+      bp(0xf3, (7u<<16) | (7u<<19)), xf(0x100e, 0), xf(0x1010, 0),
+      bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 10u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      xf(0x100c, 0x000000ff), quad(-1,1,0,1,false),
+      xf(0x100c, 0xff0000ff), line(0xa8, {{-0.8f,0.5f},{-0.2f,0.5f}}),
+      xf(0x100c, 0x00ff00ff), line(0xb0, {{0.2f,-0.5f},{0.8f,-0.5f},{0.8f,-0.2f}}),
+      // Same material and TEV state: this quad must not batch into the line draw.
+      rectangle(0.2f, 0.8f, 0.1f, 0.3f, 0, 1, false),
+      xf(0x100c, 0x0000ffff), quad2});
+  renderer->Present();
+  const std::string lines_path = prefix + "_21.bmp";
+  image = SDL_LoadBMP(lines_path.c_str());
+  if (!image) { std::fprintf(stderr, "line capture: %s\n", SDL_GetError()); return 1; }
+  auto finds_color = [&](int x, int y, int channel) {
+    for (int yy = y - 3; yy <= y + 3; ++yy)
+      for (int xx = x - 3; xx <= x + 3; ++xx) {
+        const auto px = sample(xx, yy);
+        if (px[channel] > 200 && px[(channel+1)%3] < 40 && px[(channel+2)%3] < 40)
+          return true;
+      }
+    return false;
+  };
+  const bool line_red = finds_color(160, 120, 0) || finds_color(160, 360, 0);
+  const bool line_green = finds_color(480, 120, 1) || finds_color(480, 360, 1);
+  const bool strip_second = finds_color(576, 156, 1) || finds_color(576, 324, 1);
+  const bool separate_quad = finds_color(480, 192, 1) || finds_color(480, 288, 1);
+  const bool alternate_quad = finds_color(320, 240, 2);
+  if (!line_red || !line_green || !strip_second || !separate_quad || !alternate_quad) {
+    std::fprintf(stderr, "GX line/strip/quad/quad2 mismatch: %d,%d,%d,%d,%d\n", line_red,
+                 line_green, strip_second, separate_quad, alternate_quad);
+    ok = false;
+  }
+  SDL_FreeSurface(image); std::remove(lines_path.c_str());
+
+  // Equal color inputs cover the true branch of each equality mode as well
+  // as the false branch of each greater-than mode.
+  std::vector<GXCommand> equal_cmds{
+      bp(0x00, 1), bp(0x28, 0), bp(0x41, 0),
+      xf(0x100e, 0), xf(0x1010, 0), xf(0x100c, 0x64641eff),
+      bp(0xe2, 100u | (255u<<12)), bp(0xe3, 30u | (100u<<12)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19))};
+  for (unsigned mode = 0; mode < 8; ++mode) {
+    equal_cmds.push_back(bp(0xc0, (10u<<12) | (2u<<8) | (12u<<4) | 15u |
+        (3u<<16) | ((mode&1u)<<18) | (1u<<19) | ((mode>>1)<<20)));
+    const float left = -1.f + mode * 0.25f;
+    equal_cmds.push_back(quad(left, left + 0.25f, 0, 1, false));
+  }
+  g_stat_frames = 22;
+  renderer->Render(equal_cmds); renderer->Present();
+  const std::string equal_path = prefix + "_22.bmp";
+  image = SDL_LoadBMP(equal_path.c_str());
+  if (!image) { std::fprintf(stderr, "TEV equality capture: %s\n", SDL_GetError()); return 1; }
+  for (unsigned mode = 0; mode < 8; ++mode) {
+    const auto actual = sample(40 + mode * 80, 240);
+    const bool white = mode & 1;
+    if (white ? (actual[0] < 245 || actual[1] < 245 || actual[2] < 245) :
+                (actual[0] > 10 || actual[1] > 10 || actual[2] > 10)) {
+      std::fprintf(stderr, "TEV equality %u mismatch: %u,%u,%u\n", mode,
+                   actual[0], actual[1], actual[2]);
+      ok = false;
+    }
+  }
+  SDL_FreeSurface(image); std::remove(equal_path.c_str());
+
+  // RGB and alpha channels have independent lighting enables and masks.
+  // Light 0 has white alpha; light 1 has zero alpha. An alpha test exposes
+  // which light was used over a red background.
+  g_stat_frames = 23;
+  renderer->Render({bp(0x00, 1), bp(0x28, 0), bp(0x41, 0),
+      bp(0xf3, (7u<<16) | (7u<<19)),
+      bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 10u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      xf(0x100e, 0), xf(0x1010, 0), xf(0x100c, 0xff0000ff),
+      quad(-1,1,0,1,false),
+      xf(0x100c, 0xffffffff), xf(0x100a, 0x00000000),
+      xf(0x0603, 0xffffffff), xf(0x0613, 0xffffff00),
+      bp(0xf3, 128u | (4u<<16) | (7u<<19)),
+      xf(0x100e, 0), xf(0x1010, 6), quad(-1,-0.5f,0,1,false),
+      xf(0x100e, 6), xf(0x1010, 10), quad(-0.5f,0,0,1,false),
+      xf(0x100e, 6), xf(0x1010, 0), quad(0,0.5f,0,1,false),
+      xf(0x100e, 0), xf(0x1010, 10), quad(0.5f,1,0,1,false)});
+  renderer->Present();
+  const std::string alpha_lighting_path = prefix + "_23.bmp";
+  image = SDL_LoadBMP(alpha_lighting_path.c_str());
+  if (!image) { std::fprintf(stderr, "alpha lighting capture: %s\n", SDL_GetError()); return 1; }
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto actual = sample(80 + i * 160, 240);
+    const bool white = i == 0 || i == 2;
+    if (!(actual[0] > 245 && (white ? actual[1] > 245 && actual[2] > 245 :
+                                    actual[1] < 10 && actual[2] < 10))) {
+      std::fprintf(stderr, "independent alpha lighting %u mismatch: %u,%u,%u\n",
+                   i, actual[0], actual[1], actual[2]);
+      ok = false;
+    }
+  }
+  SDL_FreeSurface(image); std::remove(alpha_lighting_path.c_str());
+
+  // Equality must pass for every alpha compare mode, including modes that
+  // use the color inputs instead of the alpha inputs.
+  std::vector<GXCommand> alpha_equal_cmds{
+      bp(0x00, 1), bp(0x28, 0), bp(0x41, 0), bp(0xf3, (7u<<16) | (7u<<19)),
+      xf(0x100e, 0), xf(0x1010, 0), xf(0x100c, 0xff0000ff),
+      bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 10u | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      quad(-1,1,0,1,false),
+      xf(0x100c, 0x64641ec8), bp(0xe2, 100u | (200u<<12)),
+      bp(0xe3, 30u | (100u<<12)), bp(0xf6, 4),
+      bp(0xf3, 128u | (4u<<16) | (7u<<19)),
+      bp(0xc0, (10u<<12) | (2u<<8) | (15u<<4) | 12u | (1u<<19))};
+  for (unsigned mode = 0; mode < 8; ++mode) {
+    alpha_equal_cmds.push_back(bp(0xc1, (5u<<13) | (1u<<10) | (6u<<7) |
+        (7u<<4) | (3u<<16) | ((mode&1u)<<18) | (1u<<19) | ((mode>>1)<<20)));
+    const float left = -1.f + mode * 0.25f;
+    alpha_equal_cmds.push_back(quad(left, left + 0.25f, 0, 1, false));
+  }
+  g_stat_frames = 24;
+  renderer->Render(alpha_equal_cmds); renderer->Present();
+  const std::string alpha_equal_path = prefix + "_24.bmp";
+  image = SDL_LoadBMP(alpha_equal_path.c_str());
+  if (!image) { std::fprintf(stderr, "alpha equality capture: %s\n", SDL_GetError()); return 1; }
+  for (unsigned mode = 0; mode < 8; ++mode) {
+    const auto actual = sample(40 + mode * 80, 240);
+    const bool white = mode & 1;
+    if (!(actual[0] > 245 && (white ? actual[1] > 245 && actual[2] > 245 :
+                                    actual[1] < 10 && actual[2] < 10))) {
+      std::fprintf(stderr, "TEV alpha equality %u mismatch: %u,%u,%u\n", mode,
+                   actual[0], actual[1], actual[2]);
+      ok = false;
+    }
+  }
+  SDL_FreeSurface(image); std::remove(alpha_equal_path.c_str());
+
+  // GX's HALF color input is byte 128, not an implementation-dependent
+  // rounding of 127.5. Compare it with 128 and 127 in two adjacent draws.
+  g_stat_frames = 25;
+  renderer->Render({bp(0x00, 1), bp(0x28, 0), bp(0x41, 0),
+      bp(0xf3, (7u<<16) | (7u<<19)), xf(0x100e, 0), xf(0x1010, 0),
+      xf(0x100c, 0xffffffff), bp(0xe3, 0),
+      bp(0xc0, (13u<<12) | (2u<<8) | (12u<<4) | 15u |
+                (3u<<16) | (1u<<18) | (1u<<19)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      bp(0xe2, 128u), quad(-1,0,0,1,false),
+      bp(0xe2, 127u), quad(0,1,0,1,false)});
+  renderer->Present();
+  const std::string half_path = prefix + "_25.bmp";
+  image = SDL_LoadBMP(half_path.c_str());
+  if (!image) { std::fprintf(stderr, "TEV half capture: %s\n", SDL_GetError()); return 1; }
+  const auto half_equal = sample(160, 240), half_different = sample(480, 240);
+  if (!(half_equal[0] > 245 && half_equal[1] > 245 && half_equal[2] > 245 &&
+        half_different[0] < 10 && half_different[1] < 10 && half_different[2] < 10)) {
+    std::fprintf(stderr, "TEV half compare mismatch: equal=%u,%u,%u different=%u,%u,%u\n",
+                 half_equal[0], half_equal[1], half_equal[2],
+                 half_different[0], half_different[1], half_different[2]);
+    ok = false;
+  }
+  SDL_FreeSurface(image); std::remove(half_path.c_str());
+
+  // An unclamped negative half-bias is -128 in GX's signed register. Its low
+  // byte must match 128, not 129, when a later stage compares it.
+  g_stat_frames = 26;
+  renderer->Render({bp(0x00, 1u | (1u<<10)), bp(0x28, 0), bp(0x41, 0),
+      bp(0xf3, (7u<<16) | (7u<<19)), xf(0x100e, 0), xf(0x1010, 0),
+      xf(0x100c, 0xffffffff), bp(0xe3, 0),
+      bp(0xc0, (15u<<12) | (15u<<8) | (15u<<4) | 15u | (2u<<16)),
+      bp(0xc1, (7u<<13) | (7u<<10) | (7u<<7) | (5u<<4) | (1u<<19)),
+      bp(0xc2, (0u<<12) | (2u<<8) | (12u<<4) | 15u |
+                (3u<<16) | (1u<<18) | (1u<<19)),
+      bp(0xc3, (7u<<13) | (7u<<10) | (7u<<7) | (0u<<4) | (1u<<19)),
+      bp(0xe2, 128u), quad(-1,0,0,1,false),
+      bp(0xe2, 129u), quad(0,1,0,1,false)});
+  renderer->Present();
+  const std::string negative_half_path = prefix + "_26.bmp";
+  image = SDL_LoadBMP(negative_half_path.c_str());
+  if (!image) { std::fprintf(stderr, "negative half capture: %s\n", SDL_GetError()); return 1; }
+  const auto negative_equal = sample(160, 240), negative_different = sample(480, 240);
+  if (!(negative_equal[0] > 245 && negative_equal[1] > 245 && negative_equal[2] > 245 &&
+        negative_different[0] < 10 && negative_different[1] < 10 && negative_different[2] < 10)) {
+    std::fprintf(stderr, "TEV negative half compare mismatch: equal=%u,%u,%u different=%u,%u,%u\n",
+                 negative_equal[0], negative_equal[1], negative_equal[2],
+                 negative_different[0], negative_different[1], negative_different[2]);
+    ok = false;
+  }
+  SDL_FreeSurface(image); std::remove(negative_half_path.c_str());
 
   std::remove((prefix+"_1.bmp").c_str());
   std::remove((prefix+"_2.bmp").c_str());

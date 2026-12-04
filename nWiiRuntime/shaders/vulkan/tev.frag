@@ -104,6 +104,24 @@ float sel_alpha(int a, vec4 r0, vec4 r1, vec4 r2, vec4 r3, float ra, float ta,
     return 0.0;
 }
 
+// Compare inputs are the low eight bits of the selected GX color registers.
+// Round ties away from zero explicitly: GLSL round() may choose either
+// direction for ties. Both HALF and a negative half-bias represent 128 in
+// their low byte, even when an unclamped register contains a negative value.
+ivec3 tev_bytes(vec3 v) {
+    return ivec3(sign(v) * floor(abs(v) * 255.0 + 0.5)) & ivec3(255);
+}
+int tev_byte(float v) {
+    return int(sign(v) * floor(abs(v) * 255.0 + 0.5)) & 255;
+}
+
+bool tev_compare(int op, ivec3 a, ivec3 b) {
+    int av = a.r, bv = b.r;
+    if (op >= 2) { av |= a.g << 8; bv |= b.g << 8; }
+    if (op >= 4) { av |= a.b << 16; bv |= b.b << 16; }
+    return (op & 1) == 0 ? av > bv : av == bv;
+}
+
 vec2 tex_coord(int tc) {
     if (tc == 0) return v_uv01.xy;
     if (tc == 1) return v_uv01.zw;
@@ -185,14 +203,35 @@ void main() {
         float ba = sel_alpha(as.y, r0, r1, r2, r3, rasw.a, tex.a, ka);
         float ca2 = sel_alpha(as.z, r0, r1, r2, r3, rasw.a, tex.a, ka);
         float da = sel_alpha(as.w, r0, r1, r2, r3, rasw.a, tex.a, ka);
-        vec3 c = cp.x == 1 ? cd - mix(ca, cb, cc) : cd + mix(ca, cb, cc);
-        float a = ap.x == 1 ? da - mix(aa, ba, ca2) : da + mix(aa, ba, ca2);
-        c += cp.y == 1 ? 0.5 : cp.y == 2 ? -0.5 : 0.0;
-        a += ap.y == 1 ? 0.5 : ap.y == 2 ? -0.5 : 0.0;
-        if (cp.z == 1) c *= 2.0; else if (cp.z == 2) c *= 4.0;
-        else if (cp.z == 3) c *= 0.5;
-        if (ap.z == 1) a *= 2.0; else if (ap.z == 2) a *= 4.0;
-        else if (ap.z == 3) a *= 0.5;
+        vec3 c;
+        if (cp.y == 3) {
+            int op = cp.z * 2 + cp.x;
+            ivec3 a8 = tev_bytes(ca), b8 = tev_bytes(cb);
+            vec3 selected = vec3(tev_bytes(cc)) / 255.0;
+            if (op >= 6) {
+                bvec3 pass = op == 6 ? greaterThan(a8, b8) : equal(a8, b8);
+                c = cd + mix(vec3(0.0), selected, pass);
+            } else {
+                c = cd + (tev_compare(op, a8, b8) ? selected : vec3(0.0));
+            }
+        } else {
+            c = cp.x == 1 ? cd - mix(ca, cb, cc) : cd + mix(ca, cb, cc);
+            c += cp.y == 1 ? 0.5 : cp.y == 2 ? -0.5 : 0.0;
+            if (cp.z == 1) c *= 2.0; else if (cp.z == 2) c *= 4.0;
+            else if (cp.z == 3) c *= 0.5;
+        }
+        float a;
+        if (ap.y == 3) {
+            int op = ap.z * 2 + ap.x;
+            bool pass = op < 6 ? tev_compare(op, tev_bytes(ca), tev_bytes(cb)) :
+                        op == 6 ? tev_byte(aa) > tev_byte(ba) : tev_byte(aa) == tev_byte(ba);
+            a = da + (pass ? float(tev_byte(ca2)) / 255.0 : 0.0);
+        } else {
+            a = ap.x == 1 ? da - mix(aa, ba, ca2) : da + mix(aa, ba, ca2);
+            a += ap.y == 1 ? 0.5 : ap.y == 2 ? -0.5 : 0.0;
+            if (ap.z == 1) a *= 2.0; else if (ap.z == 2) a *= 4.0;
+            else if (ap.z == 3) a *= 0.5;
+        }
         if (cp.w == 1) c = clamp(c, 0.0, 1.0);
         if (ap.w == 1) a = clamp(a, 0.0, 1.0);
         if (rg.x == 0) r0.rgb = c; else if (rg.x == 1) r1.rgb = c;
@@ -201,7 +240,10 @@ void main() {
         else if (rg.y == 2) r2.a = a; else r3.a = a;
     }
 
-    out_color = r0;
+    ivec2 dest = tev.regs[tev.num_stages - 1].xy;
+    vec4 color_result = dest.x == 0 ? r0 : dest.x == 1 ? r1 : dest.x == 2 ? r2 : r3;
+    vec4 alpha_result = dest.y == 0 ? r0 : dest.y == 1 ? r1 : dest.y == 2 ? r2 : r3;
+    out_color = vec4(color_result.rgb, alpha_result.a);
 #endif
 #ifndef NO_ALPHA_TEST
     if (tev.alpha_control.w == 0) {

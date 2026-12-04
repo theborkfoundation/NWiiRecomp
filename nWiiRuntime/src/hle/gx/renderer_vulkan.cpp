@@ -250,6 +250,7 @@ struct VulkanState {
     uint8_t cull = 0;
     uint8_t vert_variant = VERT_FULL;
     uint8_t frag_variant = FRAG_FULL;
+    bool lines = false;
     bool operator==(const DrawState &o) const = default;
     uint64_t key() const {
       uint64_t k = blend | (subtract << 1) | (depth_test << 2) |
@@ -258,7 +259,8 @@ struct VulkanState {
                    ((uint64_t)(depth_func & 7) << 10) |
                    ((uint64_t)(cull & 3) << 13) |
                    ((uint64_t)(vert_variant & 1) << 15) |
-                   ((uint64_t)(frag_variant & 15) << 16);
+                   ((uint64_t)(frag_variant & 15) << 16) |
+                   ((uint64_t)lines << 20);
       return k;
     }
   };
@@ -1548,17 +1550,21 @@ void append_draw(VulkanState &s, const GXCommand &c,
                  const VulkanState::DrawState &st) {
   const auto &v = c.vertices;
   const size_t n = v.size();
-  if (n < 3) {
+  const bool lines = c.prim_type == 0xA8 || c.prim_type == 0xB0;
+  if (n < (lines ? 2u : 3u)) {
     static const int slot_small = NWII_DIAG_SLOT("vk.small_prim", diag::Kind::Info);
     diag::bump(slot_small);
     return;
   }
   uint32_t emit_verts = 0;
   switch (c.prim_type) {
-  case 0x80: emit_verts = static_cast<uint32_t>((n / 4) * 6); break;
+  case 0x80:
+  case 0x88: emit_verts = static_cast<uint32_t>((n / 4) * 6); break;
   case 0x90: emit_verts = static_cast<uint32_t>((n / 3) * 3); break;
   case 0x98:
   case 0xA0: emit_verts = static_cast<uint32_t>((n - 2) * 3); break;
+  case 0xA8: emit_verts = static_cast<uint32_t>((n / 2) * 2); break;
+  case 0xB0: emit_verts = static_cast<uint32_t>((n - 1) * 2); break;
   default:
     // Primitive types this expansion does not cover are reported once by kind
     // rather than dropped silently; an unexpanded draw is a missing picture,
@@ -1583,6 +1589,7 @@ void append_draw(VulkanState &s, const GXCommand &c,
   const uint32_t first = s.vb_used;
   switch (c.prim_type) {
   case 0x80:
+  case 0x88:
     for (size_t i = 0; i + 3 < n; i += 4) {
       append_vertex(s, v[i]); append_vertex(s, v[i + 1]); append_vertex(s, v[i + 2]);
       append_vertex(s, v[i + 2]); append_vertex(s, v[i + 3]); append_vertex(s, v[i]);
@@ -1605,6 +1612,16 @@ void append_draw(VulkanState &s, const GXCommand &c,
   case 0xA0:
     for (size_t i = 1; i + 1 < n; ++i) {
       append_vertex(s, v[0]); append_vertex(s, v[i]); append_vertex(s, v[i + 1]);
+    }
+    break;
+  case 0xA8:
+    for (size_t i = 0; i + 1 < n; i += 2) {
+      append_vertex(s, v[i]); append_vertex(s, v[i + 1]);
+    }
+    break;
+  case 0xB0:
+    for (size_t i = 1; i < n; ++i) {
+      append_vertex(s, v[i - 1]); append_vertex(s, v[i]);
     }
     break;
   }
@@ -1647,6 +1664,7 @@ void append_draw(VulkanState &s, const GXCommand &c,
     const VulkanTevUniform tev_u = MakeVulkanTevUniform(
         g_state, Config::get().game_profile.chroma_bias_i8);
     VulkanState::DrawState eff_st = st;
+    eff_st.lines = lines;
     eff_st.vert_variant = select_vert_variant(tev_u);
     eff_st.frag_variant = select_frag_variant(tev_u);
     const bool lit = (eff_st.vert_variant == VulkanState::VERT_FULL);
@@ -2096,7 +2114,8 @@ VkPipeline get_pipeline(VulkanState &s, const VulkanState::DrawState &st) {
 
   VkPipelineInputAssemblyStateCreateInfo ia{
       VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-  ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  ia.topology = st.lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
+                           VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
   VkPipelineViewportStateCreateInfo vp{
       VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};

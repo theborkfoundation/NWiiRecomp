@@ -40,61 +40,57 @@ vec3 safe_normalize(vec3 v, vec3 fallback) {
     return len2 > 0.0 ? v * inversesqrt(len2) : fallback;
 }
 
+#ifndef FAST_UNLIT
+float light_factor(int ctrl, int i, vec3 pos, vec3 normal) {
+    int diffusefunc = (ctrl >> 7) & 3;
+    int attnfunc = (ctrl >> 9) & 3;
+    vec3 ldir; float attn;
+    if (attnfunc == 3) {
+        ldir = ch.uLightPos[i].xyz - pos;
+        float dist2 = dot(ldir, ldir);
+        float dist = sqrt(dist2);
+        ldir = dist > 0.0 ? ldir / dist : normal;
+        float angle = max(0.0, dot(ldir, ch.uLightDir[i].xyz));
+        float den = dot(ch.uLightDistAtt[i].xyz, vec3(1.0, dist, dist2));
+        attn = den != 0.0 ? max(0.0, dot(ch.uLightCosAtt[i].xyz,
+                                         vec3(1.0, angle, angle * angle))) / den : 0.0;
+    } else if (attnfunc == 1) {
+        ldir = safe_normalize(ch.uLightPos[i].xyz - pos, normal);
+        float angle = dot(normal, ldir) >= 0.0 ? max(0.0, dot(normal, ch.uLightDir[i].xyz)) : 0.0;
+        vec3 distAttn = diffusefunc == 0 ? ch.uLightDistAtt[i].xyz :
+                        safe_normalize(ch.uLightDistAtt[i].xyz, vec3(1.0, 0.0, 0.0));
+        float den = dot(distAttn, vec3(1.0, angle, angle * angle));
+        attn = den != 0.0 ? max(0.0, dot(ch.uLightCosAtt[i].xyz,
+                                         vec3(1.0, angle, angle * angle))) / den : 0.0;
+    } else {
+        ldir = safe_normalize(ch.uLightPos[i].xyz - pos, normal);
+        attn = 1.0;
+    }
+    float ndl = diffusefunc == 0 ? 1.0 :
+                diffusefunc == 1 ? dot(ldir, normal) : max(0.0, dot(ldir, normal));
+    return attn * ndl;
+}
+#endif
+
 vec4 dolphin_chan(int chan, vec3 pos, vec3 nrm, vec4 vcol) {
     int ctrl = ch.uChanCtrl[chan];
     int actrl = ch.uChanCtrl[chan + 2];
-    bool matsrc_vtx  = (ctrl & 1) != 0;
-    bool lit         = (ctrl & 2) != 0;
-    bool ambsrc_vtx  = (ctrl & 0x40) != 0;
-    int  diffusefunc = (ctrl >> 7) & 3;
-    int  attnfunc    = (ctrl >> 9) & 3;
-    int  lightmask   = ((ctrl >> 2) & 0xF) | (((ctrl >> 11) & 0xF) << 4);
-    bool amatsrc_vtx = (actrl & 1) != 0;
-    bool alit        = (actrl & 2) != 0;
-    bool aambsrc_vtx = (actrl & 0x40) != 0;
-
-    vec4 mat = vec4(matsrc_vtx ? vcol.rgb : ch.uMatColor[chan].rgb,
-                    amatsrc_vtx ? vcol.a : ch.uMatColor[chan].a);
-    vec4 lacc = vec4(lit  ? (ambsrc_vtx  ? vcol.rgb : ch.uAmbColor[chan].rgb) : vec3(1.0),
-                     alit ? (aambsrc_vtx ? vcol.a   : ch.uAmbColor[chan].a)   : 1.0);
-
+    bool lit = (ctrl & 2) != 0;
+    bool alit = (actrl & 2) != 0;
+    vec4 mat = vec4((ctrl & 1) != 0 ? vcol.rgb : ch.uMatColor[chan].rgb,
+                    (actrl & 1) != 0 ? vcol.a : ch.uMatColor[chan].a);
+    vec4 lacc = vec4(lit ? ((ctrl & 0x40) != 0 ? vcol.rgb : ch.uAmbColor[chan].rgb) : vec3(1.0),
+                     alit ? ((actrl & 0x40) != 0 ? vcol.a : ch.uAmbColor[chan].a) : 1.0);
 #ifndef FAST_UNLIT
-    if (lit) {
-        vec3 _normal = safe_normalize(nrm, vec3(0.0, 0.0, 1.0));
+    int rgb_mask = ((ctrl >> 2) & 15) | (((ctrl >> 11) & 15) << 4);
+    int alpha_mask = ((actrl >> 2) & 15) | (((actrl >> 11) & 15) << 4);
+    if (lit || alit) {
+        vec3 normal = safe_normalize(nrm, vec3(0.0, 0.0, 1.0));
         for (int i = 0; i < 8; ++i) {
-            if ((lightmask & (1 << i)) == 0) continue;
-            vec3 ldir; float attn;
-            if (attnfunc == 3) { // spot
-                ldir = ch.uLightPos[i].xyz - pos;
-                float dist2 = dot(ldir, ldir);
-                float dist = sqrt(dist2);
-                ldir = dist > 0.0 ? ldir / dist : _normal;
-                attn = max(0.0, dot(ldir, ch.uLightDir[i].xyz));
-                float spot_den = dot(ch.uLightDistAtt[i].xyz, vec3(1.0, dist, dist2));
-                attn = spot_den != 0.0
-                    ? max(0.0, ch.uLightCosAtt[i].x + ch.uLightCosAtt[i].y * attn +
-                               ch.uLightCosAtt[i].z * attn * attn) / spot_den
-                    : 0.0;
-            } else if (attnfunc == 1) { // specular
-                ldir = safe_normalize(ch.uLightPos[i].xyz - pos, _normal);
-                attn = (dot(_normal, ldir) >= 0.0)
-                           ? max(0.0, dot(_normal, ch.uLightDir[i].xyz)) : 0.0;
-                vec3 cosAttn = ch.uLightCosAtt[i].xyz;
-                vec3 distAttn = (diffusefunc == 0) ? ch.uLightDistAtt[i].xyz
-                                                   : safe_normalize(ch.uLightDistAtt[i].xyz, vec3(1.0, 0.0, 0.0));
-                float spec_den = dot(distAttn, vec3(1.0, attn, attn * attn));
-                attn = spec_den != 0.0
-                    ? max(0.0, dot(cosAttn, vec3(1.0, attn, attn * attn))) / spec_den
-                    : 0.0;
-            } else { // none / directional
-                ldir = safe_normalize(ch.uLightPos[i].xyz - pos, _normal);
-                attn = 1.0;
-            }
-            float ndl = (diffusefunc == 0) ? 1.0
-                      : ((diffusefunc == 1) ? dot(ldir, _normal)
-                                            : max(0.0, dot(ldir, _normal)));
-            lacc.rgb += attn * ndl * ch.uLightCol[i].rgb;
-            lacc.a   += attn * ndl * ch.uLightCol[i].a;
+            if (lit && (rgb_mask & (1 << i)) != 0)
+                lacc.rgb += light_factor(ctrl, i, pos, normal) * ch.uLightCol[i].rgb;
+            if (alit && (alpha_mask & (1 << i)) != 0)
+                lacc.a += light_factor(actrl, i, pos, normal) * ch.uLightCol[i].a;
         }
     }
 #endif
